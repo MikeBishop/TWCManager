@@ -217,6 +217,8 @@
         # to keep the car's 'outside' limit.  -1 is the default.
         #"chargeNowLimit": 100,
         #"greenEnergyLimit": 90,
+        # scheduledLimit is the limit a schedule takes when it is first
+        # made; after that each schedule rule keeps its own.
         #"scheduledLimit": 50,
         #"nonScheduledLimit": -1,
 
@@ -450,7 +452,7 @@
       #   "condition": [ "eq" ],
       #   "value": [ 1 ],
       #   "charge_amps": "settings.scheduledAmpsMax",
-      #   "charge_limit": "config.scheduledLimit" },
+      #   "charge_limit": "scheduledChargeLimit()" },
 
       # { "name": "Track Green Energy",
       #   "match": [ "tm_hour", "tm_hour", "settings.hourResumeTrackGreenEnergy" ],

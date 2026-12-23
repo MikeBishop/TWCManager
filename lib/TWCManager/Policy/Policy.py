@@ -37,7 +37,7 @@ class Policy:
             "condition": ["eq"],
             "value": [1],
             "charge_amps": "settings.scheduledAmpsMax",
-            "charge_limit": "config.scheduledLimit",
+            "charge_limit": "scheduledChargeLimit()",
         },
         # If we are within Track Green Energy schedule, charging will be
         # performed based on the amount of solar energy being produced.
@@ -462,6 +462,11 @@ class Policy:
             return self.master.getMaxAmpsForTargetGridUsage()
         elif value == "checkScheduledCharging()":
             return self.master.checkScheduledCharging()
+        elif value == "scheduledChargeLimit()":
+            return self.master.getScheduledChargeLimit()
+        elif value == "settings.scheduledAmpsMax":
+            # Answered from the rules, so the policies that name it need no change
+            return self.master.getScheduledAmpsMax()
 
         # If value is tiered, split it up
         if value.find(".") != -1:

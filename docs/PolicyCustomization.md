@@ -128,6 +128,13 @@ the `config.json` file:
 - `greenEnergyLimit`
 - `nonScheduledLimit`
 
+Each schedule rule has its own limit. `scheduledLimit` is the limit a
+schedule set on the Schedule page or with `setScheduledChargingSettings`
+takes when it is first made.
+The default Scheduled Charging policy charges to the limit of the rule in
+effect, `scheduledChargeLimit()`; a custom policy can still use
+`config.scheduledLimit`.
+
 ## Latching
 
 Sometimes, the conditions that trigger a policy could cause those conditions no
@@ -278,7 +285,14 @@ The values in a policy definition are:
 - `now`: The current time as seconds past the epoch
 - `tm_hour`:  The current hour as an integer (0-23)
 - `config.*`: Retrieves a value from `config.json`
-- `settings.*`:  Retrieves a value from `settings.json`
+- `settings.*`:  Retrieves a value from `settings.json`, except
+  `settings.scheduledAmpsMax`: the amps of the schedule rule in effect now
+  (all the install allows if it sets none), and outside one, the amps of the
+  schedule that the Schedule page and `setScheduledChargingSettings` set, or 0
+- `checkScheduledCharging()`:  `1` while a schedule rule that starts at a time,
+  for every car, is in effect, else `0`
+- `scheduledChargeLimit()`:  The charge limit of that rule, or -1 if it sets
+  none or none is in effect
 - `modules.*`:  Retrieves a value exposed by the specified module.  Some useful
   module properties are:
   - From `TeslaPowerwall2`:

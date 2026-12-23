@@ -952,3 +952,35 @@ def test_a_failing_request_pass_still_enforces_the_policy_limit(monkeypatch):
     p.master.chargeRequests.update.side_effect = RuntimeError("registry")
     p.enforcePolicy(p.getPolicyByName("Non Scheduled Charging"))
     assert p.master.chargeRequests.drop.called and p.master.setPolicyLimit.called
+
+
+@pytest.mark.parametrize(
+    "extra, amps, limit",
+    [
+        ({"amps": 24, "limit": 70}, 24, 70),
+        # All the install allows; the cars keep their own limits
+        ({}, 32, -1),
+    ],
+)
+def test_scheduled_charging_takes_amps_and_limit_from_the_rule_in_its_window(
+    extra, amps, limit
+):
+    from datetime import datetime
+
+    from TWCManager.Policy.Policy import Policy
+    from TWCManager.TWCMaster import TWCMaster
+
+    master = TWCMaster("AB", {"config": {"wiringMaxAmpsAllTWCs": 32}})
+    rule = {"id": "night", "timing": "start", "from": 0, "to": 300, "days": 0x7F}
+    master.settings.update(scheduledAmpsMax=16, chargeRules=[dict(rule, **extra)])
+    policy = Policy(master)
+
+    class Night(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 21, 2, 0)
+
+    with patch("TWCManager.TWCMaster.datetime", Night):
+        scheduled = policy.getPolicyByName("Scheduled Charging")
+        assert policy.policyValue(scheduled["charge_amps"]) == amps
+        assert policy.policyValue(scheduled["charge_limit"]) == limit

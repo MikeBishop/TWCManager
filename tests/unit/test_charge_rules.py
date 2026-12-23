@@ -3,11 +3,11 @@ Charge rules and the windows they yield: real naive-local datetimes for each
 occurrence, and the rule the old schedule settings describe.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 
-from TWCManager.ChargeRules.Rule import Rule, fromJSON, legacyRule, windows
+from TWCManager.ChargeRules.Rule import Rule, fromJSON, legacyRule, nextStart, windows
 
 MON, TUE, ALL = 1, 2, 0x7F
 DAY_OF_MONTH = {"Sun": 4, "Mon": 5, "Tue": 6, "Wed": 7, "Thu": 8, "Fri": 9, "Sat": 10}
@@ -66,6 +66,7 @@ def test_windows(rule, now, expected):
     (S(22.5, 6.25, MON, 16, flex=0), ("start", 1350, 375, MON)),
     (S(1, 7, MON, 16, flex=1), ("late", 60, 420, MON)),              # same-day window: no shift
     (S(20, 7, 1 << 6, 16, flex=1), ("late", 1200, 420, MON)),        # Sunday wraps to Monday
+    (S("22:30", 6.25, MON, 16), None),                               # hand-edited
     (S(20, -1, MON, 16), None), (S(20, 7, 0, 16), None), (S(20, 7, MON, 0), None),
     (S(0, 0, MON, 16), None),                                        # equal hours: no schedule
 ])
@@ -101,3 +102,19 @@ def test_a_once_rule_has_one_window_opening_when_it_was_made():
     for now in (datetime(2026, 12, 18, 9), datetime(2026, 12, 25, 10, 59)):
         assert [(w.start, w.end) for w in windows(rule, now)] == expected
     assert windows(rule, datetime(2026, 12, 25, 11)) == []
+
+
+ONCE = Rule(id="t", timing="late", fromMinute=22 * 60, toMinute=7 * 60, date=date(2026, 1, 30))
+
+
+# fmt: off
+@pytest.mark.parametrize("rule, now, expected", [
+    (R("start", 22*60, 5*60, MON), at("Mon 23:00"), datetime(2026, 1, 5, 22)),  # open now
+    (R("start", 22*60, 5*60, MON), at("Wed 12:00"), datetime(2026, 1, 12, 22)),  # past the planning reach
+    (ONCE, at("Mon 12:00"), datetime(2026, 1, 29, 22)),
+    (ONCE, datetime(2026, 1, 30, 7), None),
+    (Rule(**dict(vars(ONCE), active=False)), at("Mon 12:00"), None),
+])
+# fmt: on
+def test_next_start(rule, now, expected):
+    assert nextStart(rule, now) == expected

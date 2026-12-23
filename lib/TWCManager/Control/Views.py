@@ -3,6 +3,8 @@ import json
 import math
 import time
 
+from TWCManager.ChargeRules.Requests import isoRows
+from TWCManager.ChargeRules.Rule import nextStart, toJSON
 from TWCManager.EVSEInstance.Gen2TWC import Gen2TWC
 from TWCManager.EVSEInstance.Gen3TWC import Gen3TWC
 from TWCManager.Vehicle.Presence import presence
@@ -154,6 +156,18 @@ def pointsTotal(points) -> dict:
         "lifetimekWh": sum(p["gen2"]["lifetimekWh"] for p in points if p["gen2"]),
         "carsCharging": sum(1 for p in points if p["ampsDrawn"] > 0),
     }
+
+
+def chargeRulesView(master, now) -> dict:
+    """/api/getChargeRules: each rule with the start of its current or next
+    window, and the status of each car under it."""
+    status = master.chargeRequests.status()
+    rules = []
+    for rule in master.chargeRequests.rules():
+        rows = isoRows(r for r in status if r["rule"] == rule.id)
+        start = nextStart(rule, now)
+        rules.append(dict(toJSON(rule), next=start and start.isoformat(), status=rows))
+    return {"rules": rules}
 
 
 def chargingPointsView(master) -> dict:

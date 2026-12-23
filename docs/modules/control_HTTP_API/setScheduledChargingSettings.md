@@ -5,6 +5,16 @@
 You can save the scheduled settings via a POST request. It sets the same
 schedule as the Schedule page; see [Charge Scheduling](../../Scheduling.md).
 
+The schedule is one charge rule, the one that
+[getChargeRules](getChargeRules.md) lists with `legacy` `true`. This command
+replaces that rule, or makes it again if it was deleted, and leaves every
+other rule alone. If the rule is changed with
+[setChargeRule](setChargeRule.md) into something these fields cannot
+describe (one car, a date, or no start time), it is no longer the schedule: `getStatus`
+reports no schedule, and the next call to this command makes a new one. The
+rule keeps the charge limit it has; a new one takes `scheduledLimit` from the
+configuration.
+
 ## Format of request
 
 The setScheduledChargingSettings API command should be accompanied by a JSON-formatted request payload, providing the data to set:
