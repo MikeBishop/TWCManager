@@ -7,7 +7,7 @@ from datetime import datetime
 
 import pytest
 
-from TWCManager.ChargeRules.Rule import Rule, legacyRule, windows
+from TWCManager.ChargeRules.Rule import Rule, fromJSON, legacyRule, windows
 
 MON, TUE, ALL = 1, 2, 0x7F
 DAY_OF_MONTH = {"Sun": 4, "Mon": 5, "Tue": 6, "Wed": 7, "Thu": 8, "Fri": 9, "Sat": 10}
@@ -76,3 +76,28 @@ def test_legacy_rule(settings, expected):
         assert rule is None
     else:
         assert (rule.timing, rule.fromMinute, rule.toMinute, rule.days) == expected
+
+
+# fmt: off
+@pytest.mark.parametrize("data, message", [
+    ({"timing": "start", "from": 0, "days": 1}, "until"),            # start needs its end
+    ({"timing": "late", "to": 420}, "days or a date"),
+    ({"timing": "late", "to": 420, "days": 1, "date": "2026-12-25"}, "days or a date"),
+    ({"timing": "late", "to": 420, "days": 1, "limit": 40}, "50"),
+])
+# fmt: on
+def test_rules_that_cannot_be_stored(data, message):
+    with pytest.raises(ValueError, match=message):
+        fromJSON(data)
+
+
+def test_a_once_rule_has_one_window_opening_when_it_was_made():
+    # Finishing at 11:00 on Friday 25th, made at 09:00 the Friday before:
+    # one window, a week long, not one each day
+    rule = fromJSON(
+        {"timing": "late", "to": 660, "date": "2026-12-25", "created": "2026-12-18T09:00:00"}
+    )
+    expected = [(datetime(2026, 12, 18, 9), datetime(2026, 12, 25, 11))]
+    for now in (datetime(2026, 12, 18, 9), datetime(2026, 12, 25, 10, 59)):
+        assert [(w.start, w.end) for w in windows(rule, now)] == expected
+    assert windows(rule, datetime(2026, 12, 25, 11)) == []

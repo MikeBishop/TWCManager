@@ -4,8 +4,8 @@ rate each started car is held at.
 
 A car stays started (latched) until its window ends or it reaches its
 target, so a moving estimate of its need never stops and restarts it.
-Latches live in settings, which loadSettings replaces after the master is
-built, so they are read afresh each pass.
+Rules and latches live in settings, which loadSettings replaces after the
+master is built, so they are read afresh each pass.
 
 House load comes and goes, so a start is also planned against the house's
 own draw at the same time on each of the last two days, kept in settings as
@@ -13,13 +13,25 @@ a mean per 15-minute slot. The draw, not what a grid limit left, so the
 history holds when the limit changes.
 """
 
+import dataclasses
 import datetime
+import json
 import logging
 import math
-from typing import FrozenSet, NamedTuple, Optional
+import uuid
+from typing import FrozenSet, List, NamedTuple, Optional
 
 from TWCManager.ChargeRules import Planner
-from TWCManager.ChargeRules.Rule import Rule, between, legacyRule, number, windows
+from TWCManager.ChargeRules.Rule import (
+    Rule,
+    between,
+    chargeLimit,
+    fromJSON,
+    legacyRule,
+    number,
+    toJSON,
+    windows,
+)
 from TWCManager.Vehicle import Presence
 from TWCManager.Vehicle.Phases import carPhases
 from TWCManager.Vehicle.Providers.Provider import vehicleMaxAmps
@@ -33,6 +45,7 @@ SELF_CAPPED = 0.9  # of its offer
 KEY = "chargeRequests"
 SLOT = 900
 DAY = 86400 // SLOT
+RULES = "chargeRules"
 
 
 class PointFact(NamedTuple):
@@ -132,15 +145,180 @@ class ChargeRequests:
         self._status = []
         # The load slot in progress: its number, unrounded mean and readings
         self._running = (None, 0, 0)
+        # The stored rules already warned of
+        self._skipped = set()
 
-    def rules(self):
-        # A late car charges to the Scheduled Charging policy's limit, as
-        # overridden; legacyRule keeps it only where enforcePolicy would apply it
+    def rules(self) -> List[Rule]:
+        """The stored rules that are valid."""
+        self._upgrade()
+        with self.master.settingsLock:
+            entries = list(self._entries())
+        found = []
+        for entry in entries:
+            try:
+                found.append(fromJSON(entry))
+            except ValueError as e:
+                # Read every pass: warn once a run, not once a second
+                text = json.dumps(entry, sort_keys=True, default=str)
+                if text not in self._skipped:
+                    self._skipped.add(text)
+                    logger.warning("Skipped a stored charge rule: %s: %s", e, text)
+        return found
+
+    def _upgrade(self):
+        # The first read makes the list from the old schedule keys, and
+        # leaves those keys as they are, so a rollback finds the schedule as
+        # it was. The limit is read with no lock held: a policy value may
+        # read a module
+        if RULES in self.master.settings:
+            return
+        limit = self._upgradeLimit()
+        with self.master.settingsLock:
+            settings = self.master.settings
+            if RULES in settings:
+                return
+            rule = legacyRule(settings, limit)
+            if rule:
+                now = datetime.datetime.now().replace(microsecond=0)
+                rule = dataclasses.replace(rule, legacy=True, created=now)
+            settings[RULES] = [toJSON(rule)] if rule else []
+        self.master.queue_background_task({"cmd": "saveSettings"})
+
+    def _entries(self):
+        # The stored list, under settingsLock. Settings loaded since the
+        # upgrade ran may not have it yet
+        entries = self.master.settings.get(RULES, [])
+        if isinstance(entries, list):
+            return entries
+        if "list" not in self._skipped:
+            self._skipped.add("list")
+            logger.warning("Ignored stored charge rules that are not a list")
+        return []
+
+    def _upgradeLimit(self):
+        # The Scheduled Charging policy's limit as it stands, override
+        # included: the old schedule charged to it. Outside 50 to 100 it set
+        # none, and the car kept its own
         policy = self.master.getModuleByName("Policy")
         scheduled = policy.getPolicyByName("Scheduled Charging") if policy else None
-        limit = policy.policyValue(scheduled.get("charge_limit")) if scheduled else None
-        rule = legacyRule(self.master.settings, limit)
-        return [rule] if rule else []
+        if not scheduled:
+            return self._configLimit()
+        return chargeLimit(policy.policyValue(scheduled.get("charge_limit")))
+
+    def _configLimit(self):
+        return chargeLimit(self.master.config["config"].get("scheduledLimit"))
+
+    def _save(self, entries):
+        # Under settingsLock
+        self.master.settings[RULES] = entries
+        self.master.queue_background_task({"cmd": "saveSettings"})
+
+    def setRule(self, rule: Rule) -> Rule:
+        """Adds rule (id None: a new id) or replaces the one with its id."""
+        self._upgrade()
+        with self.master.settingsLock:
+            entries = list(self._entries())
+            index = next(
+                (
+                    i
+                    for i, e in enumerate(entries)
+                    if isinstance(e, dict)
+                    and rule.id is not None
+                    and e.get("id") == rule.id
+                ),
+                None,
+            )
+            try:
+                old = None if index is None else fromJSON(entries[index])
+            except ValueError:
+                old = None
+            now = datetime.datetime.now().replace(microsecond=0)
+            # Whether the old API owns it is the store's to say, not the caller's
+            legacy = bool(old and old.legacy)
+            # The old fields name no car, no date and no cheap timing, and
+            # always a start hour
+            if (
+                rule.car
+                or rule.date
+                or rule.timing == "cheap"
+                or rule.fromMinute is None
+            ):
+                legacy = False
+            rule = dataclasses.replace(
+                rule,
+                id=rule.id or uuid.uuid4().hex[:8],
+                created=old.created if old else now,
+                legacy=legacy,
+            )
+            # Raises for a rule no read would load
+            fromJSON(toJSON(rule))
+            if index is None:
+                entries.append(toJSON(rule))
+            else:
+                entries[index] = toJSON(rule)
+            self._save(entries)
+        return rule
+
+    def deleteRule(self, ruleId: str) -> bool:
+        """Removes the rule with that id; False if there is none."""
+        self._upgrade()
+        with self.master.settingsLock:
+            entries = self._entries()
+            kept = [
+                e
+                for e in entries
+                if not (isinstance(e, dict) and e.get("id") == ruleId)
+            ]
+            if len(kept) == len(entries):
+                return False
+            self._save(kept)
+        return True
+
+    def legacyRule(self) -> Optional[Rule]:
+        """The rule the old schedule API owns, or None."""
+        return next((r for r in self.rules() if r.legacy), None)
+
+    def setLegacySchedule(
+        self,
+        enabled: bool,
+        fromMinute: int,
+        toMinute: int,
+        days: int,
+        amps: float,
+        late: bool,
+    ) -> None:
+        """The old API's schedule: replaces, makes or (not enabled) removes
+        the rule it owns, mapped as the upgrade maps the old keys."""
+        self._upgrade()
+        with self.master.settingsLock:
+            old = self.legacyRule()
+            # The old fields carry no limit: the rule keeps its own
+            limit = old.limit if old else self._configLimit()
+            schedule = {
+                "scheduledAmpsMax": amps,
+                "scheduledAmpsStartHour": fromMinute / 60,
+                "scheduledAmpsEndHour": toMinute / 60,
+                "scheduledAmpsDaysBitmap": days,
+                "scheduledAmpsFlexStart": int(late),
+            }
+            rule = legacyRule(schedule, limit) if enabled else None
+            entries = [
+                e
+                for e in self._entries()
+                if not (
+                    old and old.id and isinstance(e, dict) and e.get("id") == old.id
+                )
+            ]
+            if rule:
+                now = datetime.datetime.now().replace(microsecond=0)
+                rule = dataclasses.replace(
+                    rule,
+                    id=(old and old.id) or uuid.uuid4().hex[:8],
+                    created=old.created if old else now,
+                    legacy=True,
+                )
+                entries.append(toJSON(rule))
+            self._save(entries)
 
     def scheduledNow(self, now):
         """The every-car "start" rule whose window holds now."""

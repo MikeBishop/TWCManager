@@ -82,6 +82,8 @@ def test_num_cars_charging_now_has_no_side_effects():
 def test_get_status_does_not_start_a_session():  # HTTP thread
     m = pureGen2(feed=40, slaves=0)
     m.getModuleByName("Policy").active_policy = "Non Scheduled Charging"
+    # Upgraded already: the first read of the rules saves those it builds
+    m.settings["chargeRules"] = []
     s = m.newSlave(b"\x82\x44", 80)
     s.reportedAmpsActual = 10
     assert m.getStatus()["carsCharging"] == 0
