@@ -9,6 +9,10 @@ from TWCManager.Logging.LoggerFactory import LoggerFactory
 logger = LoggerFactory.get_logger("Policy", "Policy")
 
 
+# Car limits the Schedule page sets, in settings under the same name
+LIMITS_SET_ON_PAGE = ("config.greenEnergyLimit", "config.nonScheduledLimit")
+
+
 class Policy:
     active_policy = None
 
@@ -467,6 +471,9 @@ class Policy:
         elif value == "settings.scheduledAmpsMax":
             # Answered from the rules, so the policies that name it need no change
             return self.master.getScheduledAmpsMax()
+        elif value in LIMITS_SET_ON_PAGE and value[7:] in self.master.settings:
+            # Set on the Schedule page; config.json gives the value until then
+            return self.policyValue("settings." + value[7:])
 
         # If value is tiered, split it up
         if value.find(".") != -1:

@@ -984,3 +984,41 @@ def test_scheduled_charging_takes_amps_and_limit_from_the_rule_in_its_window(
         scheduled = policy.getPolicyByName("Scheduled Charging")
         assert policy.policyValue(scheduled["charge_amps"]) == amps
         assert policy.policyValue(scheduled["charge_limit"]) == limit
+
+
+@pytest.mark.parametrize(
+    "resume, want",
+    [
+        (-1, "Track Green Energy"),
+        # The Schedule page stores 24 for "green energy: not used"
+        (24, "Non Scheduled Charging"),
+    ],
+)
+def test_an_hour_that_never_comes_turns_daylight_green_energy_off(clock, resume, want):
+    policy = realPolicy(
+        settings={
+            "nonScheduledAction": 1,
+            "nonScheduledAmpsMax": 16,
+            "hourResumeTrackGreenEnergy": resume,
+            "sunrise": 6,
+            "sunset": 20,
+        }
+    )
+    clock.now = 12 * HOUR
+    policy.setChargingPerPolicy()
+    assert policy.active_policy == want
+
+
+@pytest.mark.parametrize(
+    "settings, want",
+    [
+        ({}, 60),
+        # Set on the Schedule page; saved settings may be strings
+        ({"greenEnergyLimit": "80"}, 80),
+        ({"greenEnergyLimit": -1}, -1),
+    ],
+)
+def test_the_green_energy_limit_set_on_the_schedule_page_beats_config(settings, want):
+    policy = realPolicy(settings=settings)
+    policy.config["config"]["greenEnergyLimit"] = 60
+    assert policy.policyValue("config.greenEnergyLimit") == want

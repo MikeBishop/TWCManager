@@ -122,6 +122,15 @@ def closed(rule: Rule, now: datetime.datetime) -> bool:
     return rule.date is not None and _window(rule, rule.date).end <= now
 
 
+def openingDays(rule: Rule) -> int:
+    """The days the window of rule, which has a start time, opens on: a late
+    rule's days are its deadline's, and an overnight window opens the evening
+    before."""
+    if rule.timing == "late" and rule.toMinute <= rule.fromMinute:
+        return (rule.days >> 1 | rule.days << 6) & 0x7F
+    return rule.days
+
+
 def legacyRule(settings: dict, limit) -> Optional[Rule]:
     """The rule the old schedule keys describe, id "legacy", or None. It
     takes limit as its own only from 50 to 100."""

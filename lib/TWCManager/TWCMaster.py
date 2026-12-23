@@ -18,9 +18,8 @@ import random
 import requests
 import bisect
 import itertools
-from typing import NamedTuple
-from TWCManager.ChargeRules.Requests import ChargeRequests, PointFact
-from TWCManager.ChargeRules.Rule import DAYS
+from TWCManager.ChargeRules.Requests import ChargeRequests, PointFact, isoRows
+from TWCManager.ChargeRules.Rule import DAYS, openingDays
 from TWCManager.Logging.LoggerFactory import LoggerFactory
 from TWCManager.Vehicle.Registry.VehicleRegistry import VehicleRegistry, isAnonKey
 from TWCManager.Vehicle.Providers.Order import ProviderOrder
@@ -41,17 +40,6 @@ from TWCManager.Vehicle.FleetSpend import FleetSpend
 from TWCManager.Vehicle.WatchBudget import WatchBudget
 
 logger = LoggerFactory.get_logger("Master", "Master")
-
-
-class LegacySchedule(NamedTuple):
-    # The old schedule fields: hours from midnight, the days the window
-    # opens (Monday bit 0), and flex start 1 for a late rule
-    start: float
-    end: float
-    days: int
-    flex: int
-    amps: float
-    enabled: bool
 
 
 # A fresh install's settings, and the keys every loaded settings file gets
@@ -83,9 +71,12 @@ SETTING_RULES = {
     "enableDebugCommands": (int, 0, 1),
     "homeLat": (float, -90, 90),
     "homeLon": (float, -180, 180),
-    "hourResumeTrackGreenEnergy": (int, -1, 23),
+    "greenEnergyLimit": (int, -1, 100),
+    # 24, an hour that never comes, keeps green energy off in daylight
+    "hourResumeTrackGreenEnergy": (int, -1, 24),
     "nonScheduledAction": (int, 1, 3),
     "nonScheduledAmpsMax": (int, 0, "wiringMaxAmpsAllTWCs"),
+    "nonScheduledLimit": (int, -1, 100),
     "scheduledAmpsBatterySize": (int, 41, 1000),
     "scheduledAmpsDaysBitmap": (int, 0, 0x7F),
     "scheduledAmpsEndHour": (float, -1, 24),
@@ -936,29 +927,12 @@ class TWCMaster:
             sent += 1
         return sent
 
-    def legacySchedule(self):
-        """The rule the old API owns in the old fields' terms; no schedule
-        without one."""
-        rule = self.chargeRequests.legacyRule()
-        if rule is None:
-            return LegacySchedule(-1, -1, 0, 0, 0, False)
-        days, late = rule.days, rule.timing == "late"
-        # A late rule's days are its deadline's; an overnight window opened
-        # the evening before
-        if late and rule.toMinute <= rule.fromMinute:
-            days = (days >> 1 | days << 6) & 0x7F
-        start, end = rule.fromMinute / 60, rule.toMinute / 60
-        amps = self._ruleAmps(rule)
-        return LegacySchedule(start, end, days, int(late), amps, rule.active)
-
-    def _ruleAmps(self, rule):
+    def ruleAmps(self, rule):
+        """The amps rule allows; with none, all the install allows."""
         amps = rule.amps or self.config["config"]["wiringMaxAmpsAllTWCs"]
-        # Whole amps as an int, as the old setting held them: the Schedule
-        # form selects its option by text
+        # Whole amps as an int, as the old setting held them and old getStatus
+        # clients read them
         return int(amps) if amps == int(amps) else amps
-
-    def getScheduledAmpsDaysBitmap(self):
-        return self.legacySchedule().days
 
     def getScheduledAmpsBatterySize(self):
         return self.settings.get("scheduledAmpsBatterySize", 100)
@@ -967,22 +941,14 @@ class TWCMaster:
         """The amps of the every-car start rule in its window, else those of
         the old API's rule, else 0. A rule with none allows all the install
         allows."""
-        rule = self.chargeRequests.scheduledNow(datetime.now())
-        return self._ruleAmps(rule) if rule else self.legacySchedule().amps
+        requests = self.chargeRequests
+        rule = requests.scheduledNow(datetime.now()) or requests.legacyRule()
+        return self.ruleAmps(rule) if rule else 0
 
     def getScheduledChargeLimit(self):
         """The limit of the every-car start rule in its window, or -1."""
         rule = self.chargeRequests.scheduledNow(datetime.now())
         return rule.limit if rule and rule.limit else -1
-
-    def getScheduledAmpsStartHour(self):
-        return self.legacySchedule().start
-
-    def getScheduledAmpsEndHour(self):
-        return self.legacySchedule().end
-
-    def getScheduledAmpsFlexStart(self):
-        return self.legacySchedule().flex
 
     def getSlaveLifetimekWh(self):
         # This function is called from a Scheduled Task
@@ -1037,8 +1003,11 @@ class TWCMaster:
 
         # Reported from the rule the old API owns, so a client that reads
         # these and sets them back changes no other rule
-        owned = self.legacySchedule()
-        start, end, days = owned.start, owned.end, owned.days
+        owned = self.chargeRequests.legacyRule()
+        start, end, days = -1, -1, 0
+        if owned:
+            start, end = owned.fromMinute / 60, owned.toMinute / 60
+            days = openingDays(owned)
         requests = self.chargeRequests.status()
         late = {r.id for r in self.chargeRequests.rules() if r.timing == "late"}
         planned = [r["plannedStart"] for r in requests if r["rule"] in late]
@@ -1049,17 +1018,14 @@ class TWCMaster:
         data["scheduledChargingStartHour"] = start
         data["scheduledChargingFlexStart"] = round(flexStart, 2)
         data["scheduledChargingEndHour"] = end
-        data["chargeRequests"] = [
-            {k: v.isoformat() if isinstance(v, datetime) else v for k, v in r.items()}
-            for r in requests
-        ]
+        data["chargeRequests"] = isoRows(requests)
         minute = lambda hour: round(hour * 60) if hour >= 0 else -1
         schedule = {
-            "enabled": owned.enabled,
-            "amps": owned.amps,
+            "enabled": bool(owned and owned.active),
+            "amps": self.ruleAmps(owned) if owned else 0,
             "startingMinute": minute(start),
             "endingMinute": minute(end),
-            "flexStartEnabled": owned.flex,
+            "flexStartEnabled": int(bool(owned) and owned.timing == "late"),
             "flexStartingMinute": minute(flexStart),
             "flexEndingMinute": minute(end),
             "flexBatterySize": self.getScheduledAmpsBatterySize(),

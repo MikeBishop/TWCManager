@@ -287,7 +287,6 @@ def render_settings(api, master=None):
     # The handler's helper globals: their output is not under test.
     for name in (
         "addButton",
-        "chargeScheduleDay",
         "checkBox",
         "checkForUpdates",
         "doChargeSchedule",
@@ -295,7 +294,6 @@ def render_settings(api, master=None):
         "locatedVehicles",
         "navbarItem",
         "optionList",
-        "timeList",
         "vehicles",
     ):
         env.globals[name] = lambda *args, **kwargs: ""

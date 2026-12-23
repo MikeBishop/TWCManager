@@ -1,86 +1,95 @@
 <!DOCTYPE html>
+{#- A car limit: its own, or 50-100 in steps of 5, with a stored value off
+    the steps kept -#}
+{% macro limitSelect(id, value) -%}
+  <select class="form-control form-control-sm w-auto ml-2" id="{{ id }}" name="{{ id }}">
+    <option value="-1" {{ "selected" if value < 50 or value > 100 else "" }}>its own limit</option>
+    {% for l in (range(50, 101, 5)|list + ([value] if 50 <= value <= 100 and value % 5 else []))|sort %}
+      <option value="{{ l }}" {{ "selected" if l == value else "" }}>{{ l }}%</option>
+    {% endfor %}
+  </select>
+{%- endmacro %}
 <html lang='en'>
   <head>
     <title>TWCManager</title>
     {% include 'bootstrap.html.j2' %}
+    <script type="text/javascript" src="/static/js/format.js"></script>
+    <script type="text/javascript" src="/static/js/schedule.js"></script>
+    <style>
+      /* One grid for every line, so each piece lines up with the same piece above it */
+      #rules { display: grid; grid-template-columns: repeat(10, auto) 1fr; gap: 0.25rem 0.4rem; align-items: center; justify-items: start; margin-bottom: 0.5rem; }
+      #rules .rule-line { display: contents; }
+      #rules .rule-more { grid-column: 2 / -1; padding: 0.25rem 0.5rem 0.5rem; border-left: 2px solid #dee2e6; gap: 0.25rem 1.5rem; }
+      #rules .rule-expand { padding-left: 0; padding-right: 0; white-space: nowrap; }
+      #rules .rule-unused { visibility: hidden; }
+      /* A switch, since it turns a rule on and off rather than choosing it */
+      #rules input.rule-switch { -webkit-appearance: none; appearance: none; position: relative; width: 2.1em; height: 1.2em; margin: 0; border-radius: 0.6em; background: #adb5bd; cursor: pointer; transition: background 0.15s; }
+      #rules input.rule-switch::before { content: ""; position: absolute; top: 0.15em; left: 0.15em; width: 0.9em; height: 0.9em; border-radius: 50%; background: #fff; transition: left 0.15s; }
+      #rules input.rule-switch:checked { background: #28a745; }
+      #rules input.rule-switch:checked::before { left: 1.05em; }
+      #rules input.rule-switch:focus { outline: none; box-shadow: 0 0 0 0.2rem rgba(40, 167, 69, 0.35); }
+      /* On a phone, as on the Vehicles page: each line a block of its own,
+         its pieces wrapping */
+      @media (max-width: 767.98px) {
+        #rules { display: block; }
+        #rules .rule-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.4rem; border-top: 1px solid #dee2e6; padding: 0.5em 0; }
+        #rules .rule-unused { display: none !important; }
+        /* A line of its own, so every rule folds the same way whatever its
+           status says */
+        #rules .rule-more, #rules .rule-status { flex-basis: 100%; }
+      }
+    </style>
   </head>
   <body>
     {% include 'navbar.html.j2' %}
-    <form method=POST action='/schedule/save'>
-    <table width = 100%>
-      <tr width = 100%>
-        <td width = 50%>
-          <table>
-            <tr valign="top">
-              <td colspan = 2><b>Charge Schedule Settings:</b>
-            </tr>
-            <tr>
-              <td><b>Resume tracking green energy at:</b></td>
-              <td>
-                {{ optionList(timeList, 
-                     {
-                       "name": "resumeGreenEnergy",
-                       "value": clock(master.getHourResumeTrackGreenEnergy()),
-                     })|safe
-                }}
-              </td>
-              <td colspan = 3><i>Green Energy Tracking will not start until this time each day.</i></td>
-            </tr>
-            <tr>
-              <td><b>Scheduled Charge Rate:</b></td>
-              <td>
-                {{ optionList(
-                     ampsList,
-                     {
-                       "name": "scheduledAmpsMax",
-                       "value": master.legacySchedule().amps,
-                     },
-                   )|safe
-                }}
-              </td>
-            </tr>
-            <tr>
-              <td><b>Scheduled Charge Time:</b></td>
-              <td>
-                {{ optionList(timeList, 
-                  {"name": "startCommonChargeTime",
-                   "value": clock(master.getScheduledAmpsStartHour())})|safe }}
-              </td>
-              <td> to </td>
-              <td>
-                {{ optionList(timeList, 
-                  {"name": "endCommonChargeTime",
-                   "value": clock(master.getScheduledAmpsEndHour())})| safe }}
-              </td>
-            </tr>
-            <tr>
-              <td><b>Timing:</b></td>
-              <td colspan=3>
-                {{ optionList(
-                     [["start", "Charge from the start of the window"],
-                      ["late", "Finish by the end of the window, starting as late as possible"]],
-                     {"name": "timing",
-                      "value": "late" if master.getScheduledAmpsFlexStart() else "start"})|safe }}
-              </td>
-            </tr>
-              <tr>
-                <td><input class='btn btn-outline-success' type=submit value='Save Settings' /></td>
-              </tr>
-              <tr>
-                <td colspan=4>Click <a href='https://github.com/ngardiner/TWCManager/tree/v{{ master.version }}/docs/Scheduling.md' target='_new'>here</a> for more information on Charge Scheduling.
-                </td>
-              </tr>
-            </table>
-            </td>
-            <td width = 50%>
-              <table>
-                <tr>
-                  <td colspan = 2><b>Charging Schedule:</b>
-                </tr>
-                {% for dayOfWeek in ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] %}
-                  {{ chargeScheduleDay(dayOfWeek)|safe }}
-                {% endfor %}
-              </table>
-              </form>
-            </td>
-          </tr>
+    <div class="container-fluid">
+      <p class="text-muted mb-2">Charge Now and emergency <a href="/policy">policies</a>, while they apply, come first and pause these rules.</p>
+      <h4>Charge rules</h4>
+      <div id="rules"></div>
+      <button type="button" class="btn btn-sm btn-outline-success" id="addRule">+ Add rule</button>
+      {#
+        The three settings map onto what the policy list reads:
+        nonScheduledAction 3 follows green energy at any hour; 2 charges
+        nothing and skips daylight green energy; 1 charges at
+        nonScheduledAmpsMax, with daylight green energy from
+        hourResumeTrackGreenEnergy, which 24 never reaches.
+      #}
+      {% set action = master.settings.get("nonScheduledAction", 1)|int %}
+      {% set resume = master.settings.get("hourResumeTrackGreenEnergy", -1)|int %}
+      {% set amps = master.settings.get("nonScheduledAmpsMax", 6)|int %}
+      {% if action == 3 %}{% set green = "any" %}
+      {% elif action == 2 or resume >= 24 %}{% set green = "off" %}
+      {% elif resume < 1 %}{% set green = "-1" %}
+      {% else %}{% set green = resume|string %}{% endif %}
+      {% set otherwise = "0" if action == 2 else amps|string %}
+      {% set greenLimit = master.settings.get("greenEnergyLimit", master.config["config"].get("greenEnergyLimit", -1))|int %}
+      {% set otherLimit = master.settings.get("nonScheduledLimit", master.config["config"].get("nonScheduledLimit", -1))|int %}
+      <form id="otherwise" class="mt-3">
+        <div class="form-inline mb-2">
+          <b class="mr-2">Then, green energy:</b>
+          <select class="form-control form-control-sm w-auto" id="greenChoice">
+            <option value="off" {{ "selected" if green == "off" else "" }}>not used</option>
+            <option value="-1" {{ "selected" if green == "-1" else "" }}>sunrise to sunset</option>
+            {% for hour in range(1, 24) %}
+              <option value="{{ hour }}" {{ "selected" if green == hour|string else "" }}>{{ "%02d:00" % hour }} to sunset</option>
+            {% endfor %}
+            <option value="any" {{ "selected" if green == "any" else "" }}>at any hour</option>
+          </select>
+          <span id="greenLimitPart" style="display: inline-flex; align-items: center" {{ "hidden" if green == "off" else "" }}><span class="ml-2">to</span>{{ limitSelect("greenEnergyLimit", greenLimit) }}</span>
+        </div>
+        <div id="otherwiseRow" class="form-inline" {{ "hidden" if action == 3 else "" }}>
+          <b class="mr-2">Otherwise:</b>
+          <select class="form-control form-control-sm w-auto" id="otherwiseChoice">
+            <option value="0" {{ "selected" if otherwise == "0" else "" }}>don't charge</option>
+            {% for option in ampsList[1:] %}
+              <option value="{{ option[0] }}" {{ "selected" if otherwise == option[0]|string else "" }}>charge at {{ option[1] }}</option>
+            {% endfor %}
+          </select>
+          <span id="otherLimitPart" style="display: inline-flex; align-items: center" {{ "hidden" if otherwise == "0" else "" }}><span class="ml-2">to</span>{{ limitSelect("nonScheduledLimit", otherLimit) }}</span>
+        </div>
+      </form>
+      <p class="mt-3">Click <a href='https://github.com/ngardiner/TWCManager/tree/v{{ master.version }}/docs/Scheduling.md' target='_new'>here</a> for more information on Charge Scheduling.</p>
+    </div>
+    <script type="text/javascript">Schedule.start();</script>
+  </body>
+</html>

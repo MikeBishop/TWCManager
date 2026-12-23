@@ -132,34 +132,13 @@ def _master():
     return master
 
 
-@pytest.mark.parametrize(
-    "path, body",
-    [
-        (
-            "/api/setScheduledChargingSettings",
-            {
-                "enabled": True,
-                "startingMinute": 1350,
-                "endingMinute": 375,
-                "monday": True,
-                "amps": 16,
-                "flexStartEnabled": True,
-            },
-        ),
-        # Catches the form truncating times to the hour or losing the timing
-        (
-            "/schedule/save",
-            b"resumeGreenEnergy=09%3A00&scheduledAmpsMax=16"
-            b"&startCommonChargeTime=22%3A30&endCommonChargeTime=06%3A15"
-            b"&timing=late&enabledMondayChargeTime=on",
-        ),
-    ],
-)
-def test_the_old_api_still_sets_and_reports_a_monday_flex_schedule(path, body):
+def test_the_old_api_still_sets_and_reports_a_monday_flex_schedule():
     # Monday 22:30 to 06:15 is a rule finishing on Tuesday; the old fields
     # still name the evening it opens
     master = _master()
-    _post(master, path, body)
+    body = {"enabled": True, "startingMinute": 1350, "endingMinute": 375}
+    body.update(monday=True, amps=16, flexStartEnabled=True)
+    _post(master, "/api/setScheduledChargingSettings", body)
     keys = ("timing", "from", "to", "days", "amps", "legacy")
     assert [tuple(r[k] for k in keys) for r in _rules(master)] == [
         ("late", 1350, 375, 2, 16, True)
@@ -261,3 +240,30 @@ def test_a_stored_rule_for_a_car_not_known_says_so_and_plans_nothing():
     [rule] = _rules(master)
     [status] = rule["status"]
     assert (status["vin"], status["blockedBy"]) == ("5YJ3E1EA1KF000009", "unknown car")
+
+
+def test_the_schedule_page_renders_with_rules_stored_and_no_schedule_tree():
+    # The pages draw from the rule list: a once rule, a per-car rule and a
+    # late rule with no start hour have no place in the old schedule fields
+    from http.server import BaseHTTPRequestHandler
+    from TWCManager.Control.HTTPControl import CreateHTTPHandlerClass
+
+    master = _master()
+    master.version, master.lastSaveFailed = "1.4.0", False
+    master.settings["webControlTheme"] = "Default"
+    master.checkForUpdates = lambda: False
+    for rule in (
+        {"timing": "start", "from": 1320, "to": 360, "days": 0x1F, "amps": 16},
+        {"timing": "late", "to": 660, "date": NEXT_WEEK, "car": VIN, "limit": 100},
+        {"timing": "late", "to": 420, "days": 0x60, "active": False},
+    ):
+        assert _post(master, "/api/setChargeRule", rule)[0] == 200
+    for path, shows in (("/schedule", "/static/js/schedule.js"), ("/", "SC @ 16A")):
+        with patch.object(BaseHTTPRequestHandler, "__init__", lambda *a, **k: None):
+            handler = CreateHTTPHandlerClass(master)()
+        handler.path, handler.headers, handler.wfile = path, {}, io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = handler.end_headers = Mock()
+        handler.do_GET()
+        handler.send_response.assert_called_with(200)
+        assert shows in handler.wfile.getvalue().decode()
