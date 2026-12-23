@@ -636,7 +636,14 @@ def test_a_broken_stored_rule_is_skipped_and_the_rest_still_load(monkeypatch, ca
     # A hand-edited entry must not stop the others or the policy thread,
     # nor fill the log once a second
     valid = {"id": "ok", "timing": "late", "to": 420, "days": 0x7F}
-    m = _master(monkeypatch, dict(LATE, chargeRules=[{"timing": "sideways"}, valid]))
+    broken = [
+        {"timing": "sideways"},
+        # Its holds and caps are keyed by its id
+        {"timing": "late", "to": 420, "days": 0x7F},
+        # Nothing plans it without a price forecast
+        {"id": "cheap", "timing": "cheap", "to": 420, "days": 0x7F},
+    ]
+    m = _master(monkeypatch, dict(LATE, chargeRules=broken + [valid]))
     _car(m, 20)
     requests = ChargeRequests(m)
     requests.update(_at(23, 45), None)
@@ -649,10 +656,9 @@ def test_a_broken_stored_rule_is_skipped_and_the_rest_still_load(monkeypatch, ca
 @pytest.mark.parametrize(
     "change, owned",
     [
-        # The old fields name no car, no date and no cheap timing
+        # The old fields name no car and no date
         ({"car": VIN}, False),
         ({"date": date(2026, 12, 25), "days": 0}, False),
-        ({"timing": "cheap"}, False),
         ({"fromMinute": None}, False),  # no start hour
         # An edit they can express keeps it, whatever the caller says
         ({"amps": 20, "legacy": False}, True),
@@ -680,3 +686,203 @@ def test_the_old_api_edits_the_owned_rule_and_keeps_its_limit(monkeypatch):
     assert (owned.timing, owned.days, owned.amps, owned.limit) == ("late", 2, 16, 60)
     requests.setLegacySchedule(False, 0, 0, 0, 0, False)
     assert [(r.id, r.legacy) for r in requests.rules()] == [(mine.id, False)]
+
+
+def test_a_car_latched_before_rules_were_listed_stays_latched(monkeypatch):
+    # Stored as one latch per car; at 90% the car would not start yet
+    old = {"rule": "legacy", "end": "2026-12-22T07:00:00"}
+    old["start"] = "2026-12-21T23:45:00"
+    m = _master(monkeypatch, dict(LATE, chargeRequests={"latches": {VIN: old}}))
+    _car(m, 90)
+    requests = ChargeRequests(m)
+    requests.update(_at(23, 50), None)
+    assert set(requests.holds) == {VIN}
+
+
+@pytest.mark.parametrize(
+    "own, friday, limit",
+    [
+        (None, 100, 100),
+        # The car's own limit is no hold of ours
+        (100, 100, None),
+        # A rule with no limit asks for the car's own, which may beat 70
+        (None, None, None),
+    ],
+)
+def test_a_car_under_two_rules_takes_the_higher_limit_and_rate_once_the_second_starts(
+    monkeypatch, own, friday, limit
+):
+    # 64% -> 70% is 6.67 kWh, 0.87 h at 7.68 kW, so the nightly rule starts
+    # the car by 05:53 on Friday and at 06:00 holds it at 6.67 kW for the
+    # hour left. The Friday rule's window opens at 06:00, too short for its
+    # 53.2 kWh, so it starts then at full rate
+    nightly = {"id": "n", "timing": "late", "from": 1200, "to": 420, "days": 0x7F}
+    once = {"id": "f", "timing": "late", "from": 360, "to": 660, "car": VIN}
+    once["date"] = "2026-12-25"
+    rules = [dict(nightly, limit=70), dict(once, limit=friday)]
+    m = _master(monkeypatch, dict(LATE, chargeRules=rules))
+    car = _car(m, 64)
+    if own:
+        car.observe("chargeLimit", own, "t")
+    requests = ChargeRequests(m)
+    requests.update(datetime(2026, 12, 25, 5, 55), None)
+    assert requests.holds[VIN].limit == 70
+    requests.update(datetime(2026, 12, 25, 6, 0), None)
+    assert requests.holds[VIN] == (32 * V, limit, "f")
+
+
+@pytest.mark.parametrize("point", [True, False])
+def test_a_start_rule_for_one_car_holds_it_through_its_window_only(monkeypatch, point):
+    # With no charging point known it is not started: a hold at no rate
+    # would take the car from the site policy for nothing
+    rule = {"id": "s", "timing": "start", "from": 780, "to": 900, "days": 0x7F}
+    m = _master(monkeypatch, dict(LATE, chargeRules=[dict(rule, car=VIN)]))
+    if not point:
+        m.pointFacts = {}
+    _car(m, 50)
+    requests = ChargeRequests(m)
+    for hour, minute, amps in [(12, 59, None), (13, 0, 32), (15, 0, None)]:
+        amps = amps if point else None
+        now = MON.replace(hour=hour, minute=minute)
+        requests.update(now, None)
+        held = requests.holds.get(VIN)
+        assert (held and held.watts) == (amps and amps * V), now
+        row = requests.status()[0]
+        assert (row["amps"], row["started"]) == (amps, amps is not None)
+        # The site policy is not Scheduled Charging
+        assert requests.scheduledNow(now) is None
+
+
+def test_a_car_under_two_capped_rules_counts_only_in_the_one_it_is_held_under(
+    monkeypatch,
+):
+    # 13:00 to 15:00: a start rule holds the first car at its 32 A; a late
+    # rule capped at 20 A holds both, and the second car, which needs more
+    # than 2 h at 20 A, has that rule's 20 A to itself
+    window = {"from": 780, "to": 900, "days": 0x7F}
+    rules = [
+        dict(window, id="a", timing="start", car=VIN, amps=32),
+        dict(window, id="b", timing="late", amps=20),
+    ]
+    m = _master(monkeypatch, dict(LATE, chargeRules=rules))
+    _car(m, 50)
+    _car(m, 50, VIN2)
+    requests = ChargeRequests(m)
+    requests.update(MON.replace(hour=13), None)
+    assert requests.holds[VIN][::2] == (32 * V, "a")
+    assert requests.holds[VIN2][::2] == (20 * V, "b")
+
+
+def test_scheduled_charging_follows_the_start_rule_that_ends_last(monkeypatch):
+    # Overlapping at 22:00: the one to 07:00 is the one charging then
+    rules = [
+        {"id": "short", "timing": "start", "from": 1200, "to": 1380, "days": 0x7F},
+        {"id": "long", "timing": "start", "from": 1260, "to": 420, "days": 0x7F},
+    ]
+    m = _master(monkeypatch, dict(LATE, chargeRules=rules))
+    assert ChargeRequests(m).scheduledNow(_at(22)).id == "long"
+
+
+@pytest.mark.parametrize(
+    "overrun, soc, change, held",
+    [
+        # Stops at the deadline
+        (False, 70, None, False),
+        # Short and plugged in: charges on at full rate, and is late
+        (True, 70, None, True),
+        (True, 80, None, False),  # reached its target
+        (True, 70, "unplug", False),
+        (True, 70, "switch off", False),
+        # Never seen to reach its target, so never overruns
+        (True, None, None, False),
+        # Daily: late for the deadline it missed, not the next one
+        (True, 70, "daily", True),
+        # Stopped at the limit it reports, short of the rule's
+        (True, 75, "stopped short", False),
+    ],
+)
+def test_past_the_deadline(monkeypatch, overrun, soc, change, held):
+    # Once, to 80% by Tuesday 07:00, made on Monday at noon
+    rule = {"id": "once", "timing": "late", "to": 420, "date": "2026-12-22"}
+    if change == "daily":
+        del rule["date"]
+        rule["days"] = 0x7F
+    rule.update(limit=80, created="2026-12-21T12:00:00", overrun=overrun)
+    m = _master(monkeypatch, dict(LATE, chargeRules=[rule]))
+    car = _car(m, soc and 70)
+    requests = ChargeRequests(m)
+    requests.update(_at(6), None)
+    assert set(requests.holds) == {VIN}
+    if soc:
+        car.observe("batteryLevel", soc, "t")
+    if change == "stopped short":
+        car.observe("chargeLimit", 75, "t")
+    if change == "unplug":
+        monkeypatch.setattr(Presence, "pluggedHere", lambda m, v: False)
+    if change == "switch off":
+        requests.setRule(replace(requests.rules()[0], active=False))
+    requests.update(_at(7, 1), None)
+    kept = held or change == "daily"
+    assert [r.id for r in requests.rules()] == (["once"] if kept else [])
+    assert set(requests.holds) == ({VIN} if held else set())
+    if held:
+        assert requests.holds[VIN].watts == 32 * V
+        row = requests.status()[0]
+        assert (row["late"], row["deadline"]) == (True, TUE_7)
+
+
+def test_a_once_rule_already_past_is_removed_and_never_starts(monkeypatch):
+    # Its date passed while TWCManager was off
+    rule = {"id": "once", "timing": "late", "to": 420, "date": "2026-12-14"}
+    m = _master(monkeypatch, dict(LATE, chargeRules=[rule]))
+    _car(m, 20)
+    requests = ChargeRequests(m)
+    requests.update(_at(23, 45), None)
+    assert requests.rules() == [] and requests.holds == {}
+
+
+@pytest.mark.parametrize("how", ["delete", "switch off"])
+def test_a_rule_deleted_or_switched_off_releases_its_latched_car(monkeypatch, how):
+    m = _master(monkeypatch)
+    _car(m, 20)
+    requests = ChargeRequests(m)
+    requests.update(_at(23, 45), None)
+    assert set(requests.holds) == {VIN}
+    if how == "delete":
+        requests.deleteRule("legacy")
+    else:
+        requests.setRule(replace(requests.legacyRule(), active=False))
+    requests.update(_at(23, 46), None)
+    assert requests.holds == {} and requests.changed == {VIN}
+    # Kept, it would restart the car unplanned when the rule is back on
+    assert m.settings["chargeRequests"] == {"latches": {}}
+
+
+# To 100%: the points to the taper, the taper, and the last hour
+FROM_70 = timedelta(hours=(22 + TAPER) * 1000 / 0.9 / HOUR + 1)
+FROM_50 = timedelta(hours=(42 + TAPER) * 1000 / 0.9 / HOUR + 1)
+MARGIN = timedelta(minutes=15)
+
+
+@pytest.mark.parametrize(
+    "once, shown",
+    [
+        # The nightly rule takes the car to 70% by Thursday 05:00, so the
+        # Friday rule starts from 70%, not from the 50% it is at now
+        ("2026-12-25", datetime(2026, 12, 25, 9) - FROM_70 - MARGIN),
+        # Due the same morning, it needs one charge from 50%: the nightly
+        # rule starts the car early enough for both, before this one's
+        # window opens at midnight
+        ("2026-12-24", datetime(2026, 12, 24, 9) - FROM_50 - MARGIN),
+    ],
+)
+def test_a_rule_due_after_another_shows_the_start_it_will_keep(monkeypatch, once, shown):
+    nightly = {"id": "n", "timing": "late", "from": 1200, "to": 300, "days": 0x7F}
+    later = {"id": "f", "timing": "late", "from": 0, "to": 540, "car": VIN}
+    rules = [dict(nightly, limit=70), dict(later, limit=100, date=once)]
+    m = _master(monkeypatch, dict(LATE, chargeRules=rules))
+    _car(m, 50)
+    requests = ChargeRequests(m)
+    requests.update(datetime(2026, 12, 23, 22, 0), None)
+    row = next(r for r in requests.status() if r["rule"] == "f")
+    assert abs(row["plannedStart"] - shown) < timedelta(minutes=1)

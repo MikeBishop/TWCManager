@@ -103,6 +103,11 @@ def windows(rule: Rule, now: datetime.datetime) -> List[Window]:
     return sorted(found, key=lambda w: w.end)
 
 
+def closed(rule: Rule, now: datetime.datetime) -> bool:
+    """Whether rule is once and its window has ended, active or not."""
+    return rule.date is not None and _window(rule, rule.date).end <= now
+
+
 def legacyRule(settings: dict, limit) -> Optional[Rule]:
     """The rule the old schedule keys describe, id "legacy", or None. It
     takes limit as its own only from 50 to 100."""

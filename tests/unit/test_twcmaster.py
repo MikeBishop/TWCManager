@@ -656,6 +656,7 @@ def test_status_reports_the_earliest_planned_start_as_json():
         }
     )
     row = {"rule": "legacy", "deadline": datetime(2026, 12, 22, 6, 15), "blockedBy": None}
+    row.update(amps=None, reached=False, late=False)
     master.chargeRequests._status = [
         dict(row, vin="A", plannedStart=datetime(2026, 12, 22, 2, 30)),
         dict(row, vin="B", plannedStart=datetime(2026, 12, 22, 1, 15)),
