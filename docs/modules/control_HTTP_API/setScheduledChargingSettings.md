@@ -2,8 +2,8 @@
 
 ## Introduction
 
-You can save the scheduled settings via a POST request. It sets the same
-schedule as the Schedule page; see [Charge Scheduling](../../Scheduling.md).
+You can save the scheduled settings via a POST request. It sets one of the
+charge rules on the Schedule page; see [Charge Scheduling](../../Scheduling.md).
 
 The schedule is one charge rule, the one that
 [getChargeRules](getChargeRules.md) lists with `legacy` `true`. This command

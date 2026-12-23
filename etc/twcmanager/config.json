@@ -216,9 +216,11 @@
         # Valid settings are integers 50-100, or use -1
         # to keep the car's 'outside' limit.  -1 is the default.
         #"chargeNowLimit": 100,
+        # greenEnergyLimit and nonScheduledLimit hold until they are set
+        # on the Schedule page.
         #"greenEnergyLimit": 90,
         # scheduledLimit is the limit a schedule takes when it is first
-        # made; after that each schedule rule keeps its own.
+        # made; after that each charge rule keeps its own.
         #"scheduledLimit": 50,
         #"nonScheduledLimit": -1,
 

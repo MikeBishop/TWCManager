@@ -1,0 +1,1 @@
+Add charge rules: schedule any number of weekly or one-off charges, for one car or all, starting at or finishing by a time, on a Schedule page that also sets the Non-Scheduled rate and car limits. `scheduledLimit` now only sets the limit a new rule starts with. (#240, #350)
