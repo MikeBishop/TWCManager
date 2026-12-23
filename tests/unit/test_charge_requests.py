@@ -5,7 +5,8 @@ import json
 import os
 import threading
 import time
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -211,11 +212,11 @@ def test_a_shared_budget_is_planned_in_the_watts_it_offers(monkeypatch):
     "change, at",
     [
         # A deadline moved earlier ends the latch at the new one
-        ({"scheduledAmpsEndHour": 5}, _at(5, 30)),
+        ({"toMinute": 5 * 60}, _at(5, 30)),
         # A start moved later than now: the car waits for it
-        ({"scheduledAmpsStartHour": 1}, _at(0, 30)),
+        ({"fromMinute": 60}, _at(0, 30)),
         # A start rule leaves the car to the site policy
-        ({"scheduledAmpsFlexStart": 0}, _at(23, 50)),
+        ({"timing": "start"}, _at(23, 50)),
     ],
 )
 def test_a_latch_ends_when_its_window_no_longer_holds_now(monkeypatch, change, at):
@@ -223,7 +224,7 @@ def test_a_latch_ends_when_its_window_no_longer_holds_now(monkeypatch, change, a
     _car(m, 20)
     requests = ChargeRequests(m)
     requests.update(_at(23, 45), None)
-    m.settings.update(change)
+    requests.setRule(replace(requests.legacyRule(), **change))
     requests.update(at, None)
     assert requests.holds == {}
     assert m.settings["chargeRequests"] == {"latches": {}}
@@ -444,30 +445,6 @@ def test_a_car_slower_than_its_point_is_planned_and_held_at_its_own_rate(
     assert requests.holds[VIN].watts == 16 * V
 
 
-@pytest.mark.parametrize(
-    "limit, target",
-    [
-        ("settings.cap", 60),
-        # Outside 50 to 100 the policy sets no limit: the car keeps its own
-        (-1, 85),
-    ],
-)
-def test_an_overridden_scheduled_charging_limit_is_the_target(
-    monkeypatch, limit, target
-):
-    m = _master(monkeypatch, limit=90)
-    m.config["policy"] = {
-        "override": [{"name": "Scheduled Charging", "charge_limit": limit}]
-    }
-    m.settings["cap"] = "60"
-    policy = Policy(m)
-    m.getModuleByName = lambda name: policy if name == "Policy" else None
-    _car(m, 50).observe("chargeLimit", 85, "t")
-    requests = ChargeRequests(m)
-    requests.update(_at(21), None)
-    assert requests.status()[0]["target"] == target
-
-
 PILOT, MOST = "availableCurrent", "chargeCurrentRequestMax"
 
 
@@ -606,3 +583,100 @@ def test_a_late_start_is_planned_against_the_load_of_the_last_two_nights(
     need = timedelta(minutes=15, hours=10 / 0.9 / pf / (amps * V / 1000))
     planned = requests.status()[0]["plannedStart"]
     assert abs(planned - (TUE_7 - need)) < timedelta(seconds=1)
+
+
+def test_upgrade_builds_the_owned_rule_once_and_leaves_the_old_keys(monkeypatch):
+    # Flex start 22:30 to 06:15 opening Monday: a rule finishing Tuesday
+    # 06:15. A rollback must find the old keys as they were, and once
+    # upgraded neither they nor scheduledLimit drive the rule
+    old = {
+        "scheduledAmpsMax": 16,
+        "scheduledAmpsStartHour": 22.5,
+        "scheduledAmpsEndHour": 6.25,
+        "scheduledAmpsDaysBitmap": 1,
+        "scheduledAmpsFlexStart": 1,
+    }
+    m = _master(monkeypatch, old, limit=80)
+    requests = ChargeRequests(m)
+    requests.rules()
+    stored = m.settings["chargeRules"]
+    keys = ("timing", "from", "to", "days", "amps", "limit", "legacy")
+    assert [tuple(e[k] for k in keys) for e in stored] == [
+        ("late", 1350, 375, 2, 16, 80, True)
+    ]
+    assert {k: m.settings[k] for k in old} == old
+    assert {"cmd": "saveSettings"} in m.queued
+    m.settings["scheduledAmpsMax"] = 32
+    m.config["config"]["scheduledLimit"] = 90
+    assert [(r.amps, r.limit) for r in requests.rules()] == [(16, 80)]
+
+
+@pytest.mark.parametrize(
+    "limit, stored",
+    [
+        ("settings.cap", 60),
+        # Outside 50 to 100 the policy set no limit: the car kept its own
+        (-1, None),
+    ],
+)
+def test_upgrade_keeps_an_overridden_scheduled_charging_limit(
+    monkeypatch, limit, stored
+):
+    m = _master(monkeypatch, limit=90)
+    m.config["policy"] = {
+        "override": [{"name": "Scheduled Charging", "charge_limit": limit}]
+    }
+    m.settings["cap"] = "60"
+    policy = Policy(m)
+    m.getModuleByName = lambda name: policy if name == "Policy" else None
+    assert [r.limit for r in ChargeRequests(m).rules()] == [stored]
+
+
+def test_a_broken_stored_rule_is_skipped_and_the_rest_still_load(monkeypatch, caplog):
+    # A hand-edited entry must not stop the others or the policy thread,
+    # nor fill the log once a second
+    valid = {"id": "ok", "timing": "late", "to": 420, "days": 0x7F}
+    m = _master(monkeypatch, dict(LATE, chargeRules=[{"timing": "sideways"}, valid]))
+    _car(m, 20)
+    requests = ChargeRequests(m)
+    requests.update(_at(23, 45), None)
+    requests.update(_at(23, 46), None)
+    assert [r.id for r in requests.rules()] == ["ok"]
+    assert set(requests.holds) == {VIN}
+    assert caplog.text.count("sideways") == 1
+
+
+@pytest.mark.parametrize(
+    "change, owned",
+    [
+        # The old fields name no car, no date and no cheap timing
+        ({"car": VIN}, False),
+        ({"date": date(2026, 12, 25), "days": 0}, False),
+        ({"timing": "cheap"}, False),
+        ({"fromMinute": None}, False),  # no start hour
+        # An edit they can express keeps it, whatever the caller says
+        ({"amps": 20, "legacy": False}, True),
+    ],
+)
+def test_editing_the_owned_rule_past_the_old_fields_releases_it(
+    monkeypatch, change, owned
+):
+    m = _master(monkeypatch)
+    requests = ChargeRequests(m)
+    requests.setRule(replace(requests.legacyRule(), **change))
+    assert (requests.legacyRule() is not None) is owned
+    assert [r.id for r in requests.rules()] == ["legacy"]
+
+
+def test_the_old_api_edits_the_owned_rule_and_keeps_its_limit(monkeypatch):
+    # The limit is set only on the rule; the old call has no field for it.
+    # A rule of the installer's own is not the old call's to change
+    m = _master(monkeypatch, limit=80)
+    requests = ChargeRequests(m)
+    mine = requests.setRule(Rule(None, "late", None, 420, days=0x7F, legacy=True))
+    requests.setRule(replace(requests.legacyRule(), limit=60))
+    requests.setLegacySchedule(True, 1350, 375, 1, 16, True)
+    owned = requests.legacyRule()
+    assert (owned.timing, owned.days, owned.amps, owned.limit) == ("late", 2, 16, 60)
+    requests.setLegacySchedule(False, 0, 0, 0, 0, False)
+    assert [(r.id, r.legacy) for r in requests.rules()] == [(mine.id, False)]

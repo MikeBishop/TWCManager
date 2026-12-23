@@ -46,11 +46,9 @@ possible.
   against the house's own draw at the same time on each of the last two days,
   so a brief spike in the house's load doesn't start a car early. This needs an EMS module reporting consumption, and a day of
   history to take effect; changing the limit takes effect at once.
-- The target is the Scheduled Charging policy's charge limit if it sets one
-  from 50 to 100: `scheduledLimit`, or the `charge_limit` of a Scheduled
-  Charging policy you override (see
-  [Policy Customization](PolicyCustomization.md)). Otherwise it is the car's
-  own limit.
+- The target is the schedule's charge limit: the one Scheduled Charging had
+  at upgrade, then whatever the Schedule page or the API sets. With none, it
+  is the car's own limit.
 - Until a car's start, the Non-Scheduled Charging action applies to it, as
   outside the window.
 - Once a car starts, it charges at the rate it needs to finish on time and
