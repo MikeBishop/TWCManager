@@ -18,6 +18,7 @@ If you're new to the TWCManager project, or if you're not new but want to know w
    * A Vehicles page showing whether each car is home, how TWCManager reaches it, and the commands it is waiting to send (1.4.1).
    * Recognition of vehicle VINs reported by TWCs, tracking of the vehicles that have charged, and per-vehicle permission to charge.
    * Limited support for other vehicles through generic interactions
+   * Charge rules: any number of weekly or one-off charges, for one car or all, starting at or finishing by a time.
 
 ## Green Power Support
 

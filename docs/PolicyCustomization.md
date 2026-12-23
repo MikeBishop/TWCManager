@@ -120,17 +120,20 @@ stays rejected until the car is unplugged.
 Acceptable values are 50-100; -1 means not to apply a limit: the car is released
 to its original limit, which is applied like any other limit.
 
-These limits are not exposed through the web interface, but can be configured in
-the `config.json` file:
+These limits are set in the `config.json` file:
 
 - `chargeNowLimit`
 - `scheduledLimit`
 - `greenEnergyLimit`
 - `nonScheduledLimit`
 
-Each schedule rule has its own limit. `scheduledLimit` is the limit a
-schedule set on the Schedule page or with `setScheduledChargingSettings`
-takes when it is first made.
+`greenEnergyLimit` and `nonScheduledLimit` are also set on the Schedule page,
+beside **green energy** and **Otherwise**. Once set there, the page's value is
+used, by custom policies as well; until then, the value in `config.json`.
+
+Each [charge rule](Scheduling.md) has its own limit. `scheduledLimit` is the
+limit a new rule starts with on the Schedule page, and the one a rule made by
+`setScheduledChargingSettings` takes.
 The default Scheduled Charging policy charges to the limit of the rule in
 effect, `scheduledChargeLimit()`; a custom policy can still use
 `config.scheduledLimit`.
@@ -170,13 +173,13 @@ Flex current (`greenEnergyFlexAmps`, `useFlexAmpsToStartCharge` and a policy's
 
 ## Planned charges
 
-When the Schedule's timing is "finish by the end of the window" (see
-[Charge Scheduling](Scheduling.md)), TWCManager starts each car when it needs
-to and holds it at the rate it needs.  Some policies pause that plan while they
-apply, and every car follows the policy instead.  A car that had started picks
-up again when the policy ends.
+Under a [charge rule](Scheduling.md) that is "finishing at" a time, or that
+names one car, TWCManager starts each car when the rule needs it to and holds
+it at the rate it needs.  Some policies pause such rules while they apply, and
+every car follows the policy instead.  A car that had started picks up again
+when the policy ends.
 
-These pause a planned charge by default:
+These pause a charge rule by default:
 
 - every `emergency` policy
 - **Charge Now**
@@ -184,7 +187,7 @@ These pause a planned charge by default:
   Charging**
 
 To change this for any entry, set `overrides_requests` on it.  This `before`
-policy, which would otherwise not pause the plan, does:
+policy, which would otherwise not pause rules, does:
 
     "extend": {
       "before": [
@@ -198,7 +201,10 @@ policy, which would otherwise not pause the plan, does:
       ]
     }
 
-Set it to `false` on an `emergency` policy that should leave the plan alone.
+Set it to `false` on an `emergency` policy that should leave "finishing at"
+rules and rules for one car alone.  A "starting at" rule for all cars is the
+Scheduled Charging policy, so an `emergency` policy that applies still takes
+priority over it.
 
 ## Webhooks
 
@@ -286,11 +292,11 @@ The values in a policy definition are:
 - `tm_hour`:  The current hour as an integer (0-23)
 - `config.*`: Retrieves a value from `config.json`
 - `settings.*`:  Retrieves a value from `settings.json`, except
-  `settings.scheduledAmpsMax`: the amps of the schedule rule in effect now
-  (all the install allows if it sets none), and outside one, the amps of the
-  schedule that the Schedule page and `setScheduledChargingSettings` set, or 0
-- `checkScheduledCharging()`:  `1` while a schedule rule that starts at a time,
-  for every car, is in effect, else `0`
+  `settings.scheduledAmpsMax`: the amps of the "starting at" rule for all cars
+  in effect now (all the install allows if it sets none), and outside one, the
+  amps of the rule that `setScheduledChargingSettings` edits, or 0
+- `checkScheduledCharging()`:  `1` while a "starting at" charge rule for all
+  cars is in effect, else `0`
 - `scheduledChargeLimit()`:  The charge limit of that rule, or -1 if it sets
   none or none is in effect
 - `modules.*`:  Retrieves a value exposed by the specified module.  Some useful

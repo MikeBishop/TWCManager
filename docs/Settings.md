@@ -48,19 +48,7 @@ Use one scheduler, not both: either TWCManager's Scheduled Charging, or the car'
 
 ### Non-Scheduled Power Action & Charge Rate
 
-This setting determines what TWCManager should do if there is no scheduled charging rate and outside of the Track Green Energy hours. The available options are:
-
-      * Charge at specified Non-Scheduled Charge Rate
-
-This option will allow vehicles to charge outside of Scheduled and Track Green Energy timings at the specified charge rate. This is the default setting (and the default Charge Rate is 6A).
-
-      * Do not Charge
-
-The Do not Charge action states that outside of scheduled or Track Green Energy hours, the TWCManager should set the available amps to 0 for Non-Scheduled Charging.
-
-      * Track Green Energy
-
-This option continues Track Green Energy outside its usual hours, which run from sunrise to sunset (6am to 8pm until TWCManager has looked up sunrise and sunset for your home location). With it, charging follows your generation and consumption at any hour.
+These are set on the Schedule page, under **Then, green energy** and **Otherwise**. See [Scheduling](Scheduling.md#green-energy-and-otherwise).
 
 ### Charge Authorization Mode
 

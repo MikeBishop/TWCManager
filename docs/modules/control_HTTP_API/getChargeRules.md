@@ -58,7 +58,7 @@ Each rule has the fields that [setChargeRule](setChargeRule.md) takes, and:
 
 | Field | Description |
 | --- | --- |
-| **legacy** | `true` for the rule that [setScheduledChargingSettings](setScheduledChargingSettings.md) and the Schedule page edit. |
+| **legacy** | `true` for the rule that [setScheduledChargingSettings](setScheduledChargingSettings.md) edits. |
 | **created** | When the rule was first saved, local time. |
 | **next** | When the rule's current or next window opens, local time, or `null` if it has none: switched off, or a date that has passed. |
 | **status** | One entry for each plugged-in car under the rule while its window is open, and one for a rule whose `car` TWCManager does not know. A `start` rule for every car has none: it runs as the Scheduled Charging policy. |
