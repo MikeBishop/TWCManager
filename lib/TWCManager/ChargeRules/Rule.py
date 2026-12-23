@@ -103,6 +103,20 @@ def windows(rule: Rule, now: datetime.datetime) -> List[Window]:
     return sorted(found, key=lambda w: w.end)
 
 
+def nextStart(rule: Rule, now: datetime.datetime) -> Optional[datetime.datetime]:
+    """The start of rule's window that holds now or comes next, however far
+    ahead, or None."""
+    if rule.date is not None:
+        # In reach when seen from REACH before it ends
+        now = max(now, _window(rule, rule.date).end - REACH)
+    # A weekly rule recurs within a week, and four reaches span eight days
+    for k in range(4):
+        found = windows(rule, now + k * REACH)
+        if found:
+            return found[0].start
+    return None
+
+
 def closed(rule: Rule, now: datetime.datetime) -> bool:
     """Whether rule is once and its window has ended, active or not."""
     return rule.date is not None and _window(rule, rule.date).end <= now

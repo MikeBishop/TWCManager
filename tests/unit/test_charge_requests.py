@@ -596,9 +596,10 @@ def test_upgrade_builds_the_owned_rule_once_and_leaves_the_old_keys(monkeypatch)
         "scheduledAmpsDaysBitmap": 1,
         "scheduledAmpsFlexStart": 1,
     }
-    m = _master(monkeypatch, old, limit=80)
+    m = _master(monkeypatch, dict(old, Schedule={"Monday": {}}), limit=80)
     requests = ChargeRequests(m)
     requests.rules()
+    assert m.settings["Schedule"] == {"Monday": {}}
     stored = m.settings["chargeRules"]
     keys = ("timing", "from", "to", "days", "amps", "limit", "legacy")
     assert [tuple(e[k] for k in keys) for e in stored] == [

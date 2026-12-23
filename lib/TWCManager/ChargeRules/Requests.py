@@ -133,6 +133,12 @@ def _index(entries, ruleId):
     )
 
 
+def isoRows(rows):
+    """rows with their times as ISO text, for JSON."""
+    iso = lambda v: v.isoformat() if isinstance(v, datetime.datetime) else v
+    return [{k: iso(v) for k, v in row.items()} for row in rows]
+
+
 def _rule(entry):
     # A stored entry as every read takes it; raises ValueError
     rule = fromJSON(entry)
@@ -243,9 +249,12 @@ class ChargeRequests:
         # none, and the car kept its own
         policy = self.master.getModuleByName("Policy")
         scheduled = policy.getPolicyByName("Scheduled Charging") if policy else None
-        if not scheduled:
+        limit = scheduled and scheduled.get("charge_limit")
+        # The default entry reads its limit from the rules, so it has none to
+        # give the first one; it stands for scheduledLimit
+        if not scheduled or limit == "scheduledChargeLimit()":
             return self._configLimit()
-        return chargeLimit(policy.policyValue(scheduled.get("charge_limit")))
+        return chargeLimit(policy.policyValue(limit))
 
     def _configLimit(self):
         return chargeLimit(self.master.config["config"].get("scheduledLimit"))
@@ -255,61 +264,62 @@ class ChargeRequests:
         self.master.settings[RULES] = entries
         self.master.queue_background_task({"cmd": "saveSettings"})
 
+    def _put(self, rule):
+        # Stores rule in place of the entry with its id, else as a new one
+        # (id None: a new id); under settingsLock. Raises ValueError for a
+        # rule no read would load
+        entries = list(self._entries())
+        index = None if rule.id is None else _index(entries, rule.id)
+        now = datetime.datetime.now().replace(microsecond=0)
+        rule = dataclasses.replace(
+            rule, id=rule.id or uuid.uuid4().hex[:8], created=rule.created or now
+        )
+        _rule(toJSON(rule))
+        if index is None:
+            entries.append(toJSON(rule))
+        else:
+            entries[index] = toJSON(rule)
+        self._save(entries)
+        return rule
+
     def setRule(self, rule: Rule) -> Rule:
-        """Adds rule (id None: a new id) or replaces the one with its id."""
+        """Adds rule (id None: a new id) or replaces the one with its id.
+        Raises ValueError for an id not stored, or a rule no read would load."""
         self._upgrade()
         with self.master.settingsLock:
-            entries = list(self._entries())
+            entries = self._entries()
             index = None if rule.id is None else _index(entries, rule.id)
+            if rule.id is not None and index is None:
+                raise ValueError("No rule has the id " + rule.id)
             try:
                 old = None if index is None else fromJSON(entries[index])
             except ValueError:
                 old = None
-            now = datetime.datetime.now().replace(microsecond=0)
-            # Whether the old API owns it is the store's to say, not the caller's
+            # Whether the old API owns it is the store's to say, not the
+            # caller's. The old fields name no car and no date, and always a
+            # start hour
             legacy = bool(old and old.legacy)
-            # The old fields name no car, no date and no cheap timing, and
-            # always a start hour
-            if (
-                rule.car
-                or rule.date
-                or rule.timing == "cheap"
-                or rule.fromMinute is None
-            ):
-                legacy = False
-            rule = dataclasses.replace(
-                rule,
-                id=rule.id or uuid.uuid4().hex[:8],
-                created=old.created if old else now,
-                legacy=legacy,
-            )
-            # Raises for a rule no read would load
-            fromJSON(toJSON(rule))
-            if index is None:
-                entries.append(toJSON(rule))
-            else:
-                entries[index] = toJSON(rule)
-            self._save(entries)
-        return rule
+            legacy = legacy and not (rule.car or rule.date or rule.fromMinute is None)
+            created = old and old.created
+            return self._put(dataclasses.replace(rule, created=created, legacy=legacy))
 
     def deleteRule(self, ruleId: str) -> bool:
         """Removes the rule with that id; False if there is none."""
         self._upgrade()
         with self.master.settingsLock:
-            entries = self._entries()
-            kept = [
-                e
-                for e in entries
-                if not (isinstance(e, dict) and e.get("id") == ruleId)
-            ]
-            if len(kept) == len(entries):
+            entries = list(self._entries())
+            index = _index(entries, ruleId)
+            if index is None:
                 return False
-            self._save(kept)
+            del entries[index]
+            self._save(entries)
         return True
 
     def legacyRule(self) -> Optional[Rule]:
         """The rule the old schedule API owns, or None."""
-        return next((r for r in self.rules() if r.legacy), None)
+        # A hand-edited one with no start hour cannot be put in its fields
+        owned = (r for r in self.rules() if r.legacy and r.fromMinute is not None)
+        return next(owned, None)
 
     def setLegacySchedule(
         self,
@@ -335,23 +345,17 @@ class ChargeRequests:
                 "scheduledAmpsFlexStart": int(late),
             }
             rule = legacyRule(schedule, limit) if enabled else None
-            entries = [
-                e
-                for e in self._entries()
-                if not (
-                    old and old.id and isinstance(e, dict) and e.get("id") == old.id
-                )
-            ]
             if rule:
-                now = datetime.datetime.now().replace(microsecond=0)
-                rule = dataclasses.replace(
-                    rule,
-                    id=(old and old.id) or uuid.uuid4().hex[:8],
-                    created=old.created if old else now,
-                    legacy=True,
+                self._put(
+                    dataclasses.replace(
+                        rule,
+                        id=old and old.id,
+                        created=old and old.created,
+                        legacy=True,
+                    )
                 )
-                entries.append(toJSON(rule))
-            self._save(entries)
+            elif old:
+                self.deleteRule(old.id)
 
     def scheduledNow(self, now):
         """Of the every-car "start" rules whose window holds now, the one
@@ -733,7 +737,13 @@ class ChargeRequests:
         for (key, _), car in found.items():
             if car.row["started"] and key in holds:
                 car.row["amps"] = master.convertWattsToAmps(holds[key].watts)
-        self._status = [car.row for car in found.values()]
+        # A rule for a car not known here, sold or mistyped, plans nothing
+        known = {car.vin for car in master.vehicleRegistry.vehicles()}
+        unknown = (r for r in rules if r.active and r.car and r.car not in known)
+        self._status = [car.row for car in found.values()] + [
+            _row(rule=r.id, vin=r.car, target=r.limit, blockedBy="unknown car")
+            for r in unknown
+        ]
         return holds, kept
 
     def heldWatts(self):

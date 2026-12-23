@@ -21,7 +21,7 @@ from TWCManager.TWCMaster import SETTING_RULES
 from TWCManager.Control.APIValidator import APIValidator
 from TWCManager.Control import Views
 from TWCManager.Control.Views import jsonSafe
-from TWCManager.ChargeRules.Rule import DAYS, number
+from TWCManager.ChargeRules.Rule import DAYS, closed, fromJSON, toJSON
 from TWCManager.Vehicle.Registry.VIN import (
     isWellFormedVIN,
     storedBleStatus,
@@ -130,6 +130,29 @@ def addVehicleByVIN(master, vin):
         ble.scanForVehicles()
     master.queue_background_task({"cmd": "saveSettings"})
     return "/vehicleDetail/" + vin
+
+
+def setChargeRule(master, data):
+    """Stores the rule data describes and returns it as stored. Raises
+    ValueError with a sentence an installer can act on."""
+    # Whether the old API owns a rule, and when it was made, are the store's
+    data = {k: v for k, v in data.items() if k not in ("legacy", "created")}
+    rule = fromJSON(data)
+    if rule.car is not None and all(
+        v.vin != rule.car for v in master.vehicleRegistry.vehicles()
+    ):
+        raise ValueError("car must be the VIN of a car TWCManager knows")
+    most = master.config["config"]["wiringMaxAmpsAllTWCs"]
+    if rule.amps is not None and rule.amps > most:
+        raise ValueError("amps must be no more than wiringMaxAmpsAllTWCs, %s" % most)
+    # A rule may stay after its window closes while a car charges on under
+    # it; it can still be switched off or changed, but not moved into the past
+    old = next((r for r in master.chargeRequests.rules() if r.id == rule.id), None)
+    span = lambda r: (r.date, r.fromMinute, r.toMinute)
+    moved = old is None or span(old) != span(rule)
+    if moved and closed(rule, datetime.now()):
+        raise ValueError("The time this rule is for has already passed")
+    return master.chargeRequests.setRule(rule)
 
 
 def canForgetVehicle(master, vin):
@@ -443,9 +466,7 @@ def CreateHTTPHandlerClass(master):
             return cb
 
         def do_chargeSchedule(self):
-            start = master.getScheduledAmpsStartHour()
-            end = master.getScheduledAmpsEndHour()
-            amps = master.getScheduledAmpsMax()
+            start, end, _, _, amps, _ = master.legacySchedule()
             page = """
     <table class='table table-sm'>
       <thead>
@@ -518,6 +539,9 @@ def CreateHTTPHandlerClass(master):
 
                 json_data = json.dumps(master.getModuleByName("Policy").charge_policy)
                 self.wfile.write(json_data.encode("utf-8"))
+
+            elif self.url.path == "/api/getChargeRules":
+                self.sendJSON(Views.chargeRulesView(master, datetime.now()))
 
             elif self.url.path == "/api/getChargingPoints":
                 self.sendJSON(Views.chargingPointsView(master))
@@ -852,6 +876,30 @@ def CreateHTTPHandlerClass(master):
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "success"}).encode("utf-8"))
 
+            elif self.url.path == "/api/setChargeRule":
+                success, data, error = APIValidator.validate_json(self.post_data)
+                try:
+                    if not success:
+                        raise ValueError(error)
+                    rule = setChargeRule(master, data)
+                except ValueError as e:
+                    self.sendJSON({"error": str(e)}, 400)
+                    return
+                master.getModuleByName("Policy").applyPolicyImmediately()
+                self.sendJSON(toJSON(rule))
+
+            elif self.url.path == "/api/deleteChargeRule":
+                success, data, error = APIValidator.validate_json(self.post_data)
+                ruleId = data.get("id") if success else None
+                if not isinstance(ruleId, str):
+                    self.sendJSON({"error": error or "id must be a string"}, 400)
+                elif master.chargeRequests.deleteRule(ruleId):
+                    master.getModuleByName("Policy").applyPolicyImmediately()
+                    self.send_response(204)
+                    self.end_headers()
+                else:
+                    self.sendJSON({"error": "No rule has the id " + ruleId}, 404)
+
             elif self.url.path == "/api/deleteConsumptionOffset":
                 success, data, error_msg = APIValidator.validate_json(self.post_data)
                 if not success:
@@ -1029,26 +1077,20 @@ def CreateHTTPHandlerClass(master):
                     startingMinute = int(data.get("startingMinute", -1))
                     endingMinute = int(data.get("endingMinute", -1))
                     amps = int(data.get("amps", -1))
-                    if (
-                        enabled
-                        and min(startingMinute, endingMinute) >= 0 < amps
-                        and days
-                    ):
-                        start, end = startingMinute / 60, endingMinute / 60
-                    else:
-                        amps, start, end, days = 0, -1, -1, 0
-                    self.storeSchedule(
-                        amps,
-                        start,
-                        end,
-                        days,
-                        timing == "late",
-                        # 100 kWh, the largest pack, so every car finishes in time
-                        scheduledAmpsBatterySize=data.get("flexBatterySize", 100),
+                    # A rate the old fields can hold, or a 400 saying why; a
+                    # schedule with no rate is switched off
+                    if amps > 0:
+                        master.checkSetting("scheduledAmpsMax", amps)
+                    # 100 kWh, the largest pack, so every car finishes in time
+                    master.setSettings(
+                        {"scheduledAmpsBatterySize": data.get("flexBatterySize", 100)}
                     )
                 except (TypeError, ValueError) as e:
                     self.badRequest(str(e))
                     return
+                master.chargeRequests.setLegacySchedule(
+                    enabled, startingMinute, endingMinute, days, amps, timing == "late"
+                )
                 master.queue_background_task({"cmd": "saveSettings"})
                 self.send_response(202)
                 self.end_headers()
@@ -1472,8 +1514,7 @@ def CreateHTTPHandlerClass(master):
             return "<tr><td>%s</td><td>%s</td></tr>" % (box, day)
 
         def dayOn(self, day):
-            days = int(number(master.getScheduledAmpsDaysBitmap(), 0))
-            return bool(days >> DAYS.index(day) & 1)
+            return bool(master.getScheduledAmpsDaysBitmap() >> DAYS.index(day) & 1)
 
         def checkForUnsafeCharactters(self, text):
             # Detect some unsafe characters in user input
@@ -1552,27 +1593,30 @@ def CreateHTTPHandlerClass(master):
             return
 
         def process_save_schedule(self):
-            def hours(field):
+            def minutes(field):
                 # HH:MM, in the form's 15-minute steps
                 hh, mm = (self.fields.get(field) or ["00:00"])[0].split(":")
-                return int(hh) + int(mm) / 60
+                return int(hh) * 60 + int(mm)
 
+            amps = self.getFieldValue("scheduledAmpsMax") or 0
             try:
-                self.storeSchedule(
-                    self.getFieldValue("scheduledAmpsMax") or 0,
-                    hours("startCommonChargeTime"),
-                    hours("endCommonChargeTime"),
-                    sum(
-                        1 << i
-                        for i, d in enumerate(DAYS)
-                        if "enabled%sChargeTime" % d in self.fields
-                    ),
-                    self.getFieldValue("timing") == "late",
-                    hourResumeTrackGreenEnergy=int(hours("resumeGreenEnergy")),
+                start, end = (minutes(f + "CommonChargeTime") for f in ("start", "end"))
+                master.checkSetting("scheduledAmpsMax", amps)
+                master.setSettings(
+                    {"hourResumeTrackGreenEnergy": minutes("resumeGreenEnergy") // 60}
                 )
             except ValueError as e:
                 self.badRequest(str(e))
                 return
+            days = sum(
+                1 << i
+                for i, d in enumerate(DAYS)
+                if "enabled%sChargeTime" % d in self.fields
+            )
+            late = self.getFieldValue("timing") == "late"
+            master.chargeRequests.setLegacySchedule(
+                True, start, end, days, int(amps), late
+            )
 
             # Save Settings
             master.queue_background_task({"cmd": "saveSettings"})
@@ -1582,22 +1626,6 @@ def CreateHTTPHandlerClass(master):
             self.end_headers()
             self.wfile.write("".encode("utf-8"))
             return
-
-        def storeSchedule(self, amps, start, end, days, late, **others):
-            # In one step, so the policy thread never plans a half-set schedule
-            # and a refused value, a ValueError, changes nothing
-            master.setSettings(
-                {
-                    "scheduledAmpsMax": amps,
-                    "scheduledAmpsStartHour": start,
-                    "scheduledAmpsEndHour": end,
-                    "scheduledAmpsDaysBitmap": days,
-                    "scheduledAmpsFlexStart": int(late),
-                    **others,
-                }
-            )
-            with master.settingsLock:
-                master.settings.pop("Schedule", None)
 
         def process_save_settings(self):
             # This function will write the settings submitted from the settings

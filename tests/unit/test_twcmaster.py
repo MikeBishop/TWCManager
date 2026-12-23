@@ -647,25 +647,36 @@ def test_status_reports_the_earliest_planned_start_as_json():
     master.getChargerLoad = master.getConsumption = master.getGeneration = Mock(
         return_value=0
     )
-    master.settings.update(
-        {
-            "scheduledAmpsStartHour": 22.5,
-            "scheduledAmpsEndHour": 6.25,
-            "scheduledAmpsMax": 16,
-            "scheduledAmpsFlexStart": 1,
-        }
-    )
+    # The old fields carry one start, a flex start: a car started for its
+    # whole window by a start rule of its own is not one
+    late = {"id": "legacy", "timing": "late", "from": 1350, "to": 375, "days": 2}
+    own = {"id": "own", "timing": "start", "from": 0, "to": 300, "days": 2, "car": "D"}
+    master.settings["chargeRules"] = [dict(late, amps=16, legacy=True), own]
     row = {"rule": "legacy", "deadline": datetime(2026, 12, 22, 6, 15), "blockedBy": None}
     row.update(amps=None, reached=False, late=False)
     master.chargeRequests._status = [
         dict(row, vin="A", plannedStart=datetime(2026, 12, 22, 2, 30)),
         dict(row, vin="B", plannedStart=datetime(2026, 12, 22, 1, 15)),
         dict(row, vin="C", plannedStart=None),
+        dict(row, rule="own", vin="D", plannedStart=datetime(2026, 12, 22, 0, 0)),
     ]
     status = json.loads(json.dumps(master.getStatus()))
     assert status["scheduledChargingStartHour"] == 22.5
     assert status["scheduledChargingFlexStart"] == 1.25
     assert status["ScheduledCharging"]["flexStartingMinute"] == 75
     assert status["chargeRequests"][0]["plannedStart"] == "2026-12-22T02:30:00"
-    master.settings.update(scheduledAmpsStartHour="22:30", scheduledAmpsFlexStart="y")
-    assert master.getStatus()["ScheduledCharging"]["startingMinute"] == -1
+
+
+def test_a_hand_edited_owned_rule_with_no_start_hour_reports_no_schedule():
+    # The old fields have no way to say "no start hour"; getStatus must not fail
+    from TWCManager.TWCMaster import TWCMaster
+
+    master = TWCMaster("AB", {"config": {"wiringMaxAmpsAllTWCs": 32}})
+    master.getModuleByName = Mock()
+    master.getChargerLoad = master.getConsumption = master.getGeneration = Mock(
+        return_value=0
+    )
+    rule = {"id": "x", "timing": "late", "to": 420, "days": 1, "legacy": True}
+    master.settings["chargeRules"] = [rule]
+    schedule = master.getStatus()["ScheduledCharging"]
+    assert (schedule["enabled"], schedule["startingMinute"]) == (False, -1)

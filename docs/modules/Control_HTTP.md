@@ -54,8 +54,10 @@ The following API endpoints exist:
 | [addConsumptionOffset](control_HTTP_API/addConsumptionOffset.md) | POST | Add or Edit a Consumption Offset value | 
 | [cancelChargeNow](control_HTTP_API/cancelChargeNow.md) | POST | Cancels active chargeNow configuration        |
 | [chargeNow](control_HTTP_API/chargeNow.md)             | POST  | Instructs charger to start charging at specified rate |
+| [deleteChargeRule](control_HTTP_API/deleteChargeRule.md) | POST | Deletes a charge rule by id |
 | [deleteConsumptionOffset](control_HTTP_API/deleteConsumptionOffset.md) | POST | Delete a Consumption Offset value |
 | getActivePolicyAction    | GET    | Provides the active policy's action: 1 charge at a fixed rate, 2 do not charge, 3 track green energy |
+| [getChargeRules](control_HTTP_API/getChargeRules.md) | GET | Provides every charge rule, when it next applies and the cars under it |
 | [getChargingPoints](control_HTTP_API/getChargingPoints.md) | GET | Provides every charging point (TWC or EVSE) with its offered and drawn amps and the car on it |
 | getConfig                | GET    | Provides the current configuration                |
 | [getConsumptionOffsets](control_HTTP_API/getConsumptionOffsets.md) | GET | List configured offsets               |
@@ -74,4 +76,5 @@ The following API endpoints exist:
 | setPolicy                | POST | Selects a policy by name (`policy`)                |
 | [setSetting](control_HTTP_API/setSetting.md)             | POST | Set settings directly via API |
 | [sendStopCommand](control_HTTP_API/sendStopCommand.md)   | POST | Sends the Stop command to all Slave TWCs     |
+| [setChargeRule](control_HTTP_API/setChargeRule.md) | POST | Adds a charge rule, or replaces one by id |
 | [setScheduledChargingSettings](control_HTTP_API/setScheduledChargingSettings.md)  | POST | Saves Scheduled Charging settings --> can be retrieved with getStatus |

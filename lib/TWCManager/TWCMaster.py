@@ -18,8 +18,9 @@ import random
 import requests
 import bisect
 import itertools
+from typing import NamedTuple
 from TWCManager.ChargeRules.Requests import ChargeRequests, PointFact
-from TWCManager.ChargeRules.Rule import DAYS, number
+from TWCManager.ChargeRules.Rule import DAYS
 from TWCManager.Logging.LoggerFactory import LoggerFactory
 from TWCManager.Vehicle.Registry.VehicleRegistry import VehicleRegistry, isAnonKey
 from TWCManager.Vehicle.Providers.Order import ProviderOrder
@@ -40,6 +41,17 @@ from TWCManager.Vehicle.FleetSpend import FleetSpend
 from TWCManager.Vehicle.WatchBudget import WatchBudget
 
 logger = LoggerFactory.get_logger("Master", "Master")
+
+
+class LegacySchedule(NamedTuple):
+    # The old schedule fields: hours from midnight, the days the window
+    # opens (Monday bit 0), and flex start 1 for a late rule
+    start: float
+    end: float
+    days: int
+    flex: int
+    amps: float
+    enabled: bool
 
 
 # A fresh install's settings, and the keys every loaded settings file gets
@@ -924,27 +936,53 @@ class TWCMaster:
             sent += 1
         return sent
 
+    def legacySchedule(self):
+        """The rule the old API owns in the old fields' terms; no schedule
+        without one."""
+        rule = self.chargeRequests.legacyRule()
+        if rule is None:
+            return LegacySchedule(-1, -1, 0, 0, 0, False)
+        days, late = rule.days, rule.timing == "late"
+        # A late rule's days are its deadline's; an overnight window opened
+        # the evening before
+        if late and rule.toMinute <= rule.fromMinute:
+            days = (days >> 1 | days << 6) & 0x7F
+        start, end = rule.fromMinute / 60, rule.toMinute / 60
+        amps = self._ruleAmps(rule)
+        return LegacySchedule(start, end, days, int(late), amps, rule.active)
+
+    def _ruleAmps(self, rule):
+        amps = rule.amps or self.config["config"]["wiringMaxAmpsAllTWCs"]
+        # Whole amps as an int, as the old setting held them: the Schedule
+        # form selects its option by text
+        return int(amps) if amps == int(amps) else amps
+
     def getScheduledAmpsDaysBitmap(self):
-        return self.settings.get("scheduledAmpsDaysBitmap", 0x7F)
+        return self.legacySchedule().days
 
     def getScheduledAmpsBatterySize(self):
         return self.settings.get("scheduledAmpsBatterySize", 100)
 
     def getScheduledAmpsMax(self):
-        schedamps = int(self.settings.get("scheduledAmpsMax", 0))
-        if schedamps > 0:
-            return schedamps
-        else:
-            return 0
+        """The amps of the every-car start rule in its window, else those of
+        the old API's rule, else 0. A rule with none allows all the install
+        allows."""
+        rule = self.chargeRequests.scheduledNow(datetime.now())
+        return self._ruleAmps(rule) if rule else self.legacySchedule().amps
+
+    def getScheduledChargeLimit(self):
+        """The limit of the every-car start rule in its window, or -1."""
+        rule = self.chargeRequests.scheduledNow(datetime.now())
+        return rule.limit if rule and rule.limit else -1
 
     def getScheduledAmpsStartHour(self):
-        return number(self.settings.get("scheduledAmpsStartHour"), -1)
+        return self.legacySchedule().start
 
     def getScheduledAmpsEndHour(self):
-        return number(self.settings.get("scheduledAmpsEndHour"), -1)
+        return self.legacySchedule().end
 
     def getScheduledAmpsFlexStart(self):
-        return int(number(self.settings.get("scheduledAmpsFlexStart"), 0))
+        return self.legacySchedule().flex
 
     def getSlaveLifetimekWh(self):
         # This function is called from a Scheduled Task
@@ -997,13 +1035,16 @@ class TWCMaster:
         else:
             data["isGreenPolicy"] = "No"
 
-        start, end = self.getScheduledAmpsStartHour(), self.getScheduledAmpsEndHour()
-        days = self.getScheduledAmpsDaysBitmap()
+        # Reported from the rule the old API owns, so a client that reads
+        # these and sets them back changes no other rule
+        owned = self.legacySchedule()
+        start, end, days = owned.start, owned.end, owned.days
         requests = self.chargeRequests.status()
-        planned = min(
-            (r["plannedStart"] for r in requests if r["plannedStart"]), default=None
-        )
-        # The old fields carry one start: the earliest any car is planned for
+        late = {r.id for r in self.chargeRequests.rules() if r.timing == "late"}
+        planned = [r["plannedStart"] for r in requests if r["rule"] in late]
+        planned = min((p for p in planned if p), default=None)
+        # The old fields carry one flex start: the earliest any car under a
+        # late rule is planned for
         flexStart = start if planned is None else planned.hour + planned.minute / 60
         data["scheduledChargingStartHour"] = start
         data["scheduledChargingFlexStart"] = round(flexStart, 2)
@@ -1014,11 +1055,11 @@ class TWCMaster:
         ]
         minute = lambda hour: round(hour * 60) if hour >= 0 else -1
         schedule = {
-            "enabled": bool(self.chargeRequests.rules()),
-            "amps": self.getScheduledAmpsMax(),
+            "enabled": owned.enabled,
+            "amps": owned.amps,
             "startingMinute": minute(start),
             "endingMinute": minute(end),
-            "flexStartEnabled": self.getScheduledAmpsFlexStart(),
+            "flexStartEnabled": owned.flex,
             "flexStartingMinute": minute(flexStart),
             "flexEndingMinute": minute(end),
             "flexBatterySize": self.getScheduledAmpsBatterySize(),
