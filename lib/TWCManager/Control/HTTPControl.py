@@ -21,7 +21,7 @@ from TWCManager.TWCMaster import SETTING_RULES
 from TWCManager.Control.APIValidator import APIValidator
 from TWCManager.Control import Views
 from TWCManager.Control.Views import jsonSafe
-from TWCManager.ChargeRules.Rule import DAYS, closed, fromJSON, toJSON
+from TWCManager.ChargeRules.Rule import DAYS, closed, fromJSON, openingDays, toJSON
 from TWCManager.Vehicle.Registry.VIN import (
     isWellFormedVIN,
     storedBleStatus,
@@ -333,11 +333,6 @@ class HTTPControl:
             self.master.releaseModule("lib.TWCManager.Control", self.__class__.__name__)
 
 
-def clock(hour):
-    # The form's nearest 15-minute step, so a saved time is always selected
-    return "%02d:%02d" % divmod(round(max(hour, 0) * 4) * 15 % 1440, 60)
-
-
 def CreateHTTPHandlerClass(master):
     class HTTPControlHandler(BaseHTTPRequestHandler):
         ampsList = []
@@ -349,7 +344,6 @@ def CreateHTTPHandlerClass(master):
         post_data = ""
         templateEnv = None
         templateLoader = None
-        timeList = []
         url = None
 
         def __init__(self, *args, **kwargs):
@@ -373,9 +367,6 @@ def CreateHTTPHandlerClass(master):
             if not len(self.hoursDurationList):
                 for hour in range(1, 25):
                     self.hoursDurationList.append([(hour * 3600), str(hour) + "h"])
-
-            if not len(self.timeList):
-                self.timeList.extend([clock(q / 4)] * 2 for q in range(96))
 
             # Define jinja2 template environment
             # Note that we specify two paths in order to the template loader.
@@ -401,16 +392,13 @@ def CreateHTTPHandlerClass(master):
             # render HTML, we can keep using those even inside jinja2
             self.templateEnv.globals.update(addButton=self.addButton)
             self.templateEnv.globals.update(ampsList=self.ampsList)
-            self.templateEnv.globals.update(chargeScheduleDay=self.chargeScheduleDay)
             self.templateEnv.globals.update(checkBox=self.checkBox)
             self.templateEnv.globals.update(checkForUpdates=master.checkForUpdates)
-            self.templateEnv.globals.update(clock=clock)
             self.templateEnv.globals.update(doChargeSchedule=self.do_chargeSchedule)
             self.templateEnv.globals.update(host=self.host)
             self.templateEnv.globals.update(hoursDurationList=self.hoursDurationList)
             self.templateEnv.globals.update(navbarItem=self.navbar_item)
             self.templateEnv.globals.update(optionList=self.optionList)
-            self.templateEnv.globals.update(timeList=self.timeList)
             self.templateEnv.globals.update(
                 vehicles=lambda: master.vehicleRegistry.vehicles()
             )
@@ -466,7 +454,24 @@ def CreateHTTPHandlerClass(master):
             return cb
 
         def do_chargeSchedule(self):
-            start, end, _, _, amps, _ = master.legacySchedule()
+            # Each hour an active weekly rule's window covers, under the day
+            # it opens; a late rule with no start hour has no fixed hours
+            marks = {}
+            for rule in master.chargeRequests.rules():
+                if not rule.active or rule.date or rule.fromMinute is None:
+                    continue
+                days = openingDays(rule)
+                start, end = rule.fromMinute / 60, rule.toMinute / 60
+                amps = master.ruleAmps(rule)
+                for i in range(24):
+                    # Marked if any of the hour is in the window; an end at
+                    # or before the start crosses midnight
+                    inWindow = (i + 1 > start, i < end)
+                    if not (all(inWindow) if start < end else any(inWindow)):
+                        continue
+                    for d, day in enumerate(DAYS):
+                        if days >> d & 1:
+                            marks[day, i] = max(marks.get((day, i), 0), amps)
             page = """
     <table class='table table-sm'>
       <thead>
@@ -479,13 +484,9 @@ def CreateHTTPHandlerClass(master):
       <tbody>"""
             for i in (x for y in (range(6, 24), range(0, 6)) for x in y):
                 page += "<tr><th scope='row'>%02d</th>" % (i)
-                # Marked if any of the hour is in the window; an end at or
-                # before the start crosses midnight
-                inWindow = (i + 1 > start, i < end)
-                inWindow = all(inWindow) if start < end else any(inWindow)
                 for day in DAYS[-1:] + DAYS[:-1]:
-                    if amps and min(start, end) >= 0 and inWindow and self.dayOn(day):
-                        page += "<td bgcolor='#CFFAFF'>SC @ %sA</td>" % amps
+                    if (day, i) in marks:
+                        page += "<td bgcolor='#CFFAFF'>SC @ %gA</td>" % marks[day, i]
                     else:
                         # Todo - need to mark track green + non scheduled chg
                         page += "<td bgcolor='#FFDDFF'>&nbsp;</td>"
@@ -1371,11 +1372,6 @@ def CreateHTTPHandlerClass(master):
 
             self.fields = urllib.parse.parse_qs(self.post_data.decode("utf-8"))
 
-            if self.url.path == "/schedule/save":
-                # User has submitted schedule.
-                self.process_save_schedule()
-                return
-
             if self.url.path == "/settings/homeLocation":
                 # User making changes to home location
                 self.process_home_location()
@@ -1509,13 +1505,6 @@ def CreateHTTPHandlerClass(master):
             )
             return page
 
-        def chargeScheduleDay(self, day):
-            box = self.checkBox("enabled" + day + "ChargeTime", self.dayOn(day))
-            return "<tr><td>%s</td><td>%s</td></tr>" % (box, day)
-
-        def dayOn(self, day):
-            return bool(master.getScheduledAmpsDaysBitmap() >> DAYS.index(day) & 1)
-
         def checkForUnsafeCharactters(self, text):
             # Detect some unsafe characters in user input
             # The intention is to minimize the risk of either user input going into the settings file
@@ -1586,41 +1575,6 @@ def CreateHTTPHandlerClass(master):
             master.queue_background_task({"cmd": "saveSettings"})
 
             # Redirect to the index page
-            self.send_response(302)
-            self.send_header("Location", "/")
-            self.end_headers()
-            self.wfile.write("".encode("utf-8"))
-            return
-
-        def process_save_schedule(self):
-            def minutes(field):
-                # HH:MM, in the form's 15-minute steps
-                hh, mm = (self.fields.get(field) or ["00:00"])[0].split(":")
-                return int(hh) * 60 + int(mm)
-
-            amps = self.getFieldValue("scheduledAmpsMax") or 0
-            try:
-                start, end = (minutes(f + "CommonChargeTime") for f in ("start", "end"))
-                master.checkSetting("scheduledAmpsMax", amps)
-                master.setSettings(
-                    {"hourResumeTrackGreenEnergy": minutes("resumeGreenEnergy") // 60}
-                )
-            except ValueError as e:
-                self.badRequest(str(e))
-                return
-            days = sum(
-                1 << i
-                for i, d in enumerate(DAYS)
-                if "enabled%sChargeTime" % d in self.fields
-            )
-            late = self.getFieldValue("timing") == "late"
-            master.chargeRequests.setLegacySchedule(
-                True, start, end, days, int(amps), late
-            )
-
-            # Save Settings
-            master.queue_background_task({"cmd": "saveSettings"})
-
             self.send_response(302)
             self.send_header("Location", "/")
             self.end_headers()

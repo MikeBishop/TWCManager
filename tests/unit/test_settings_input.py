@@ -23,7 +23,7 @@ REFUSED = object()
         ("chargeNowAmps", 81, REFUSED),
         ("chargeNowAmps", -1, REFUSED),
         ("nonScheduledAmpsMax", 12.5, REFUSED),
-        ("hourResumeTrackGreenEnergy", 24, REFUSED),
+        ("hourResumeTrackGreenEnergy", 25, REFUSED),
         ("scheduledAmpsEndHour", 23.75, 23.75),
         ("nonScheduledAction", "x", REFUSED),
         ("webControlTheme", "../../etc", REFUSED),
@@ -124,26 +124,13 @@ def test_settings_page_writes_only_its_own_settings(tmp_path):
     assert m.settings["Vehicles"] == {"VIN": {}}
 
 
-@pytest.mark.parametrize("resume, amps", [("xx:00", "16"), ("06:00", "81")])
-def test_a_refused_schedule_form_changes_nothing(tmp_path, resume, amps):
+def test_the_schedule_pages_green_energy_and_otherwise_choices_are_kept(tmp_path):
+    # Its green energy "not used" is hour 24, and it sets the two car limits
     from TWCManager.Control.HTTPControl import CreateHTTPHandlerClass
 
     m = make(tmp_path)
-    m.settings["Schedule"] = {"Common": {}}
-    before = dict(m.settings)
-    handler = CreateHTTPHandlerClass(m)
-    request = Mock(
-        fields={
-            "resumeGreenEnergy": [resume],
-            "startCommonChargeTime": ["21:00"],
-            "endCommonChargeTime": ["07:00"],
-            "scheduledAmpsMax": [amps],
-            "enabledMondayChargeTime": ["on"],
-        }
-    )
-    request.getFieldValue = lambda key: handler.getFieldValue(request, key)
-    request.badRequest = lambda e: handler.badRequest(request, e)
-    request.storeSchedule = lambda *a, **k: handler.storeSchedule(request, *a, **k)
-    handler.process_save_schedule(request)
-    request.send_response.assert_called_once_with(400)
-    assert m.settings == before
+    fields = {"hourResumeTrackGreenEnergy": 24, "greenEnergyLimit": 80}
+    fields["nonScheduledLimit"] = -1
+    request = Mock(fields=fields, getFieldValue=fields.get)
+    CreateHTTPHandlerClass(m).process_save_settings(request)
+    assert {k: m.settings.get(k) for k in fields} == fields
