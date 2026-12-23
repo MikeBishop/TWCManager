@@ -1,9 +1,11 @@
 """
-Per-car charge requests: the cars here a late rule must start now, and the
+Per-car charge requests: the cars here a rule must start now, and the
 rate each started car is held at.
 
-A car stays started (latched) until its window ends or it reaches its
-target, so a moving estimate of its need never stops and restarts it.
+A car stays started (latched) under a rule until its window ends or it
+reaches its target, so a moving estimate of its need never stops and
+restarts it. Under an overrun rule a car still short at the deadline stays
+started until it reaches its target or leaves.
 Rules and latches live in settings, which loadSettings replaces after the
 master is built, so they are read afresh each pass.
 
@@ -19,13 +21,15 @@ import json
 import logging
 import math
 import uuid
-from typing import FrozenSet, List, NamedTuple, Optional
+from typing import Callable, FrozenSet, List, NamedTuple, Optional
 
 from TWCManager.ChargeRules import Planner
 from TWCManager.ChargeRules.Rule import (
     Rule,
+    Window,
     between,
     chargeLimit,
+    closed,
     fromJSON,
     legacyRule,
     number,
@@ -62,29 +66,31 @@ class Hold(NamedTuple):
 
 
 class Latch(NamedTuple):
-    rule: str
     end: datetime.datetime  # naive local, its window's end
     start: datetime.datetime  # when it latched: the car's planned start since
 
 
 class _Car(NamedTuple):
-    # A plugged-in car under a late rule; planned when its point is known
+    # A plugged-in car under a rule that plans it; planned when its point is
+    # known
     rule: Rule
     row: dict  # its status
-    reached: bool
     fact: Optional[PointFact]
     demand: Optional[Planner.Demand]
+    span: Window  # its occurrence
+    own: Optional[int]  # its own limit
+    # The Wh it owes from a given level, or from its level now if higher
+    owedFrom: Optional[Callable[[float], float]] = None
 
 
 def _latch(entry):
     # A stored latch, or None
     try:
-        rule = entry["rule"]
         end, start = map(
             datetime.datetime.fromisoformat, (entry["end"], entry["start"])
         )
         naive = end.tzinfo is None and start.tzinfo is None
-        return Latch(rule, end, start) if isinstance(rule, str) and naive else None
+        return Latch(end, start) if naive else None
     except (TypeError, KeyError, ValueError):
         return None
 
@@ -110,11 +116,46 @@ def _reportedNeed(car, target, fact, full):
     return hours * (full if watts < SELF_CAPPED * fact.offered else watts)
 
 
+def _plans(rule):
+    # A start rule for every car is the site policy's, not the planner's
+    return rule.timing == "late" or rule.car is not None
+
+
+def _index(entries, ruleId):
+    # The stored entry with that id, by its place in the list, or None
+    return next(
+        (
+            i
+            for i, e in enumerate(entries)
+            if isinstance(e, dict) and e.get("id") == ruleId
+        ),
+        None,
+    )
+
+
+def _rule(entry):
+    # A stored entry as every read takes it; raises ValueError
+    rule = fromJSON(entry)
+    if rule.id is None:
+        raise ValueError("A stored rule needs an id")
+    if rule.timing == "cheap":
+        raise ValueError("Charging when cheapest needs a price forecast")
+    return rule
+
+
+def _row(**fields):
+    # A status row (see status()), not yet started
+    row = dict.fromkeys(("packKWh", "deadline", "plannedStart", "blockedBy", "amps"))
+    row.update(started=False, reached=False, late=False)
+    return dict(row, **fields)
+
+
 def _stored(latches):
-    return {
-        k: {"rule": x.rule, "end": x.end.isoformat(), "start": x.start.isoformat()}
-        for k, x in latches.items()
-    }
+    stored = {}
+    for (key, ruleId), x in latches.items():
+        latch = {"end": x.end.isoformat(), "start": x.start.isoformat()}
+        stored.setdefault(key, {})[ruleId] = latch
+    return stored
 
 
 def _slots(store):
@@ -140,7 +181,8 @@ class ChargeRequests:
         self.holds = {}
         self.changed = frozenset()
         self.blockedBy = None
-        # Each held car's rate before its rule's cap is shared, and when set
+        # Each held (key, rule id)'s rate before its rule's cap is shared,
+        # and when set
         self._rated = {}
         self._status = []
         # The load slot in progress: its number, unrounded mean and readings
@@ -156,7 +198,7 @@ class ChargeRequests:
         found = []
         for entry in entries:
             try:
-                found.append(fromJSON(entry))
+                found.append(_rule(entry))
             except ValueError as e:
                 # Read every pass: warn once a run, not once a second
                 text = json.dumps(entry, sort_keys=True, default=str)
@@ -218,16 +260,7 @@ class ChargeRequests:
         self._upgrade()
         with self.master.settingsLock:
             entries = list(self._entries())
-            index = next(
-                (
-                    i
-                    for i, e in enumerate(entries)
-                    if isinstance(e, dict)
-                    and rule.id is not None
-                    and e.get("id") == rule.id
-                ),
-                None,
-            )
+            index = None if rule.id is None else _index(entries, rule.id)
             try:
                 old = None if index is None else fromJSON(entries[index])
             except ValueError:
@@ -321,21 +354,35 @@ class ChargeRequests:
             self._save(entries)
 
     def scheduledNow(self, now):
-        """The every-car "start" rule whose window holds now."""
+        """Of the every-car "start" rules whose window holds now, the one
+        whose window ends last."""
         starts = [r for r in self.rules() if r.timing == "start" and r.car is None]
-        return next(
-            (r for r in starts if any(w.start <= now for w in windows(r, now))), None
-        )
+        held = [(w.end, r) for r in starts for w in windows(r, now) if w.start <= now]
+        return max(held, key=lambda x: x[0])[1] if held else None
 
     def _load(self):
-        # The valid stored latches, and whether the store holds anything else
+        # The valid stored latches by (key, rule id), and whether the store
+        # holds anything else
+        latches, dropped = {}, []
         with self.master.settingsLock:
             store = self.master.settings.get(KEY)
             raw = store.get("latches") if isinstance(store, dict) else None
             stored = raw if isinstance(raw, dict) else {}
-            latches = {k: _latch(e) for k, e in stored.items()}
-        latches = {k: x for k, x in latches.items() if x}
-        dropped = sorted(stored.keys() - latches.keys())
+            for key, byRule in stored.items():
+                # A store written before a car could be latched under
+                # several rules holds one latch a car, naming its rule
+                if isinstance(byRule, dict) and isinstance(byRule.get("rule"), str):
+                    byRule = {byRule["rule"]: byRule}
+                if not isinstance(byRule, dict):
+                    dropped.append(key)
+                    continue
+                for ruleId, entry in byRule.items():
+                    latch = _latch(entry)
+                    if latch:
+                        latches[(key, ruleId)] = latch
+                    else:
+                        dropped.append(key + "/" + ruleId)
+        dropped.sort()
         if dropped:
             logger.warning("Dropped malformed charge request latches: %s", dropped)
         return latches, bool(dropped) or (store is not None and stored is not raw)
@@ -397,49 +444,83 @@ class ChargeRequests:
     def update(self, now, blockedBy):
         before, self.blockedBy = self.holds, blockedBy
         latches, stale = self._load()
+        rules = self.rules()
         # An overriding policy holds no car, but a started car stays started
-        holds, kept = ({}, latches) if blockedBy else self._plan(now, latches)
+        holds, kept = ({}, latches) if blockedBy else self._plan(now, rules, latches)
         if stale or kept != latches:
             self._store(kept)
+        # A once rule is done when its window has closed and no car is still
+        # charging past its deadline under it
+        named = {ruleId for _, ruleId in kept}
+        for rule in rules:
+            if rule.id not in named and closed(rule, now):
+                self._expire(rule.id, now)
         # changed first: a reader that sees the new holds sees their changes
         self.changed, self.holds = frozenset(before.keys() ^ holds.keys()), holds
+
+    def _expire(self, ruleId, now):
+        # Removes the once rule with that id if it is still closed as stored:
+        # an edit since this pass read the rules may have given it a new date
+        with self.master.settingsLock:
+            entries = self._entries()
+            index = _index(entries, ruleId)
+            try:
+                done = index is not None and closed(fromJSON(entries[index]), now)
+            except ValueError:
+                done = False
+            if done:
+                self.deleteRule(ruleId)
 
     def drop(self):
         # Every car follows the site policy; latches are left as stored
         self.changed, self.holds = frozenset(self.holds), {}
 
-    def _demands(self, now, rules, supply):
-        # Each plugged-in car under each late rule, by (key, rule), with a
-        # charging point or not
+    def _demands(self, now, rules, supply, latches):
+        # Each plugged-in car under each rule that plans it, by (key, rule),
+        # with a charging point or not: a late rule, a start rule for one car,
+        # and an overrun rule whose latch on the car is past its deadline
         master, found = self.master, {}
         # The setting stands in for a car whose pack is neither reported nor learned
         packKWh = number(master.getScheduledAmpsBatterySize()) or 100
-        for rule in rules:
-            spans = windows(rule, now) if rule.timing == "late" else []
-            for car in master.vehicleRegistry.vehicles() if spans else ():
+        for rule in (r for r in rules if _plans(r)):
+            spans = windows(rule, now)
+            overruns = rule.active and rule.overrun and rule.timing != "start"
+            for car in master.vehicleRegistry.vehicles():
                 # An unnamed car may be named mid-plan; its latch would not follow
                 if car.vin is None or rule.car not in (None, car.vin):
                     continue
-                if not Presence.pluggedHere(master, car):
+                latch = latches.get((car.key, rule.id))
+                overdue = overruns and latch is not None and latch.end <= now
+                if not (spans or overdue) or not Presence.pluggedHere(master, car):
                     continue
                 # A limit we hold the car at is ours, not its own
                 held = master.heldLimits.get(car.vin)
                 own = held.outside if held else number(car.value("chargeLimit"))
                 target = rule.limit or own or 100
-                fact = master.pointFacts.get(car.key)
-                row = {
-                    "rule": rule.id,
-                    "vin": car.vin,
-                    "target": target,
-                    "packKWh": car.pack() or packKWh,
-                    "deadline": spans[0].end,
-                    "plannedStart": None,
-                    "started": False,
-                    "blockedBy": None if fact else "no charging point",
-                }
                 soc = number(car.value("batteryLevel"))
                 reached = soc is not None and soc >= target
-                demand = None
+                # Past the deadline, a car at the limit it reports has stopped
+                # short: its own limit not read, or ours not set. One never
+                # seen to reach its target ends at the deadline
+                reported = number(car.value("chargeLimit"))
+                stopped = None not in (soc, reported) and soc >= reported
+                late = overdue and soc is not None and not (reached or stopped)
+                if not (spans or late):
+                    continue
+                # A late car is under the occurrence it missed, not the next
+                span = Window(latch.start, latch.end) if late else spans[0]
+                fact = master.pointFacts.get(car.key)
+                row = _row(
+                    rule=rule.id,
+                    vin=car.vin,
+                    target=target,
+                    packKWh=car.pack() or packKWh,
+                    deadline=span.end,
+                    blockedBy=None if fact else "no charging point",
+                    reached=reached,
+                    late=late,
+                )
+                demand = owedFrom = None
                 if fact is not None:
                     # Planned in the watts offered, as the budgets count them:
                     # each delivers the power factor's share at the car
@@ -456,21 +537,99 @@ class ChargeRequests:
                         soc or 0, target, perPoint, full, carWatts
                     )
                     wattHours = _reportedNeed(car, target, fact, full) or estimate
+
+                    def owedFrom(
+                        level,
+                        soc=soc or 0,
+                        target=target,
+                        args=(perPoint, full, carWatts),
+                    ):
+                        return Planner.owedWattHours(max(soc, level), target, *args)
+
                     budgets = fact.budgets | {"site", "rule:" + rule.id} & supply.keys()
                     demand = Planner.Demand(
                         car.key,
                         rule.id,
-                        *spans[0],
+                        *span,
                         wattHours,
                         full,
                         frozenset(budgets),
                     )
-                found[(car.key, rule.id)] = _Car(rule, row, reached, fact, demand)
+                found[(car.key, rule.id)] = _Car(
+                    rule, row, fact, demand, span, own, owedFrom
+                )
         return found
 
-    def _plan(self, now, latches):
+    @staticmethod
+    def _earlier(found, car, now):
+        # The car's rule due before car's that holds it at the highest
+        # target, among those not yet reached, or None
+        mine = [
+            (other.row["target"], pair)
+            for pair, other in found.items()
+            if other.demand
+            and other.demand.key == car.demand.key
+            and now < other.span.end < car.span.end
+            and not other.row["reached"]
+        ]
+        return max(mine)[1] if mine else None
+
+    def _shownStarts(self, found, waits, supply, now):
+        # The start each waiting late rule shows. The plan owes from the
+        # car's level now, so a rule due after another for the same car
+        # would show a start it moves once the first rule charges the car.
+        # Shown instead: its own start if that comes before the first rule's;
+        # else its start from the first rule's target, if that comes after
+        # the first rule's deadline; else the first rule's start, since the
+        # car charges on from there
+        after = {}
+        for pair, car in found.items():
+            if car.demand and car.span.end > now:
+                first = self._earlier(found, car, now)
+                if first is not None:
+                    after[pair] = first
+        demands = []
+        for pair, car in found.items():
+            if not car.demand or car.span.end <= now:
+                continue
+            if pair in after:
+                level = found[after[pair]].row["target"]
+                owed = car.owedFrom(level)
+                demands.append(car.demand._replace(wattHours=owed))
+            else:
+                demands.append(car.demand)
+        chained = Planner.slack(demands, supply, now)
+        # Waits are real time: added to now as an aware time, so a start
+        # across a clock change lands on the right local hour
+        here = now.astimezone()
+        at = lambda wait: here + max(wait, datetime.timedelta())
+        starts = {}
+        for pair, wait in waits.items():
+            first = after.get(pair)
+            if first is None:
+                starts[pair] = at(wait)
+                continue
+            other = found[first]
+            if other.rule.timing == "start":
+                firstStart = other.span.start.astimezone()
+            elif first in waits:
+                firstStart = at(waits[first])
+            else:
+                firstStart = here
+            if at(wait) <= firstStart:
+                starts[pair] = at(wait)
+            elif pair not in chained:
+                # The first rule's target covers it
+                continue
+            elif at(chained[pair]) >= other.span.end.astimezone():
+                starts[pair] = at(chained[pair])
+            else:
+                starts[pair] = max(firstStart, here)
+        return starts
+
+    def _plan(self, now, rules, latches):
         # The latches kept or begun this pass, and the holds they make
-        master, rules = self.master, self.rules()
+        master = self.master
         supply = {k: w for k, w in master._budgets().items() if w != math.inf}
         grid = master.gridAllowanceAmps  # the wiring's where no grid limit is set
         wiring = master.config["config"]["wiringMaxAmpsAllTWCs"]
@@ -479,8 +638,9 @@ class ChargeRequests:
         for rule in rules:
             if rule.amps:
                 supply["rule:" + rule.id] = master.convertAmpsToWatts(rule.amps)
-        found = self._demands(now, rules, supply)
-        demands = [car.demand for car in found.values() if car.demand]
+        found = self._demands(now, rules, supply, latches)
+        # A deadline already past has no time left to plan in
+        demands = [c.demand for c in found.values() if c.demand and c.span.end > now]
         # What the limit leaves over the house's usual draw until the last
         # deadline. Not the reading now: a latch lasts, so one reading in a
         # spike of house load would start a car hours early. The live
@@ -492,53 +652,87 @@ class ChargeRequests:
             room = master.getGridRoom(limit, load)
             supply["site"] = master.convertAmpsToWatts(min(wiring, room))
         waits = Planner.slack(demands, supply, now)
-        # A latch lasts while its rule is late and the window it ends with
-        # has opened, in real time across a clock change
-        late = [r for r in rules if r.timing == "late"]
+        shownStarts = self._shownStarts(found, waits, supply, now)
+        # A latch lasts while the window it ends with has opened, in real
+        # time across a clock change; past it only while the car is late
         opened = lambda w: between(w.start, now) >= datetime.timedelta()
-        ends = {r.id: {w.end for w in windows(r, now) if opened(w)} for r in late}
+        ends = {
+            r.id: {w.end for w in windows(r, now) if opened(w)}
+            for r in rules
+            if _plans(r)
+        }
         kept = {}
-        for key, latch in latches.items():
-            car = found.get((key, latch.rule))
-            if latch.end in ends.get(latch.rule, ()) and not (car and car.reached):
-                kept[key] = latch
+        for pair, latch in latches.items():
+            car = found.get(pair)
+            if car and car.row["reached"]:
+                continue
+            if latch.end in ends.get(pair[1], ()) or (car and car.row["late"]):
+                kept[pair] = latch
         rated = {}
-        for (key, ruleId), car in found.items():
-            # A car at its target owes nothing, so has no wait
-            wait = waits.get((key, ruleId))
-            if wait is not None and key not in kept and wait <= datetime.timedelta():
-                kept[key] = Latch(ruleId, car.demand.deadline, now)
-            latch = kept.get(key)
-            car.row["started"] = started = latch is not None and latch.rule == ruleId
-            if not started:
-                if wait is not None:
+        for pair, car in found.items():
+            key, rule, starts = pair[0], car.rule, car.rule.timing == "start"
+            # A car at its target owes nothing, so has no wait; a start rule
+            # starts its car for the whole occurrence, once its point is known
+            wait = waits.get(pair)
+            if starts:
+                due = car.demand and opened(car.span) and not car.row["reached"]
+            else:
+                due = wait is not None and wait <= datetime.timedelta()
+            if due and pair not in kept:
+                kept[pair] = Latch(car.span.end, now)
+            latch = kept.get(pair)
+            car.row["started"] = latch is not None
+            if latch is None:
+                if starts:
+                    car.row["plannedStart"] = car.span.start
+                elif pair in shownStarts:
                     # The wait is real time, the start a local clock time
-                    start = now.astimezone() + max(wait, datetime.timedelta())
-                    car.row["plannedStart"] = start.astimezone().replace(tzinfo=None)
+                    begins = shownStarts[pair].astimezone()
+                    car.row["plannedStart"] = begins.replace(tzinfo=None)
                 continue
             car.row["plannedStart"] = latch.start
-            cap = supply.get("rule:" + ruleId, math.inf)
+            cap = supply.get("rule:" + rule.id, math.inf)
             # Until its point is known, as after a restart, a car is held
             # at no rate of its own
-            watts, at = (key in self.holds and self._rated.get(key)) or (0, None)
+            watts, at = (key in self.holds and self._rated.get(pair)) or (0, None)
             age = between(at, now).total_seconds() if at else math.inf
-            if car.demand and age >= REPLAN_SECS:
+            if car.demand and (starts or car.row["late"]):
+                watts, at = min(car.demand.fullWatts, cap), None
+            elif car.demand and age >= REPLAN_SECS:
                 hours = between(now, latch.end).total_seconds() / 3600
                 full = min(car.demand.fullWatts, cap)
                 watts = Planner.heldWatts(
                     car.demand.wattHours, hours, full, car.fact.minWatts
                 )
                 at = now
-            rated[key] = (watts, at, car.rule, cap)
+            rated[pair] = (watts, at, rule, cap)
         self._rated = {k: x[:2] for k, x in rated.items() if x[1]}
+        # A car under several rules is held once, at the highest rate,
+        # counted in that rule's total. Rules are not ordered, so a tie goes
+        # to the higher limit, then the rule id
+        rank = lambda p: (rated[p][0], found[p].rule.limit or found[p].own or 0, p[1])
+        best = {}
+        for pair in sorted(rated, key=rank):
+            best[pair[0]] = rated[pair]
         # A rule's amps cap the total its cars are held at
         total = {}
-        for watts, _, rule, _ in rated.values():
+        for watts, _, rule, _ in best.values():
             total[rule.id] = total.get(rule.id, 0) + watts
-        holds = {
-            key: Hold(w * min(1, cap / max(total[r.id], 1)), r.limit, r.id)
-            for key, (w, _, r, cap) in rated.items()
-        }
+        holds = {}
+        for key, (w, _, r, cap) in best.items():
+            # The highest limit, where a rule with none asks for the car's
+            # own; one not yet read may be the highest, so none is sent
+            own = found[(key, r.id)].own
+            limits = {found[p].rule.limit or own for p in rated if p[0] == key}
+            limit = None if None in limits else max(limits)
+            holds[key] = Hold(
+                w * min(1, cap / max(total[r.id], 1)),
+                None if limit == own else limit,
+                r.id,
+            )
+        for (key, _), car in found.items():
+            if car.row["started"] and key in holds:
+                car.row["amps"] = master.convertWattsToAmps(holds[key].watts)
         self._status = [car.row for car in found.values()]
         return holds, kept
 
@@ -552,7 +746,15 @@ class ChargeRequests:
 
     def status(self):
         """Per rule and car: rule, vin, target, packKWh, deadline, plannedStart,
-        started, blockedBy (a car's own, else the overriding policy)."""
+        started, blockedBy (a car's own, else the overriding policy), amps
+        (the car's held rate while started, else None), reached (at its
+        target) and late (charging on past the deadline)."""
+        # An overriding policy holds no car
         return [
-            dict(x, blockedBy=x["blockedBy"] or self.blockedBy) for x in self._status
+            dict(
+                x,
+                blockedBy=x["blockedBy"] or self.blockedBy,
+                amps=None if self.blockedBy else x["amps"],
+            )
+            for x in self._status
         ]
