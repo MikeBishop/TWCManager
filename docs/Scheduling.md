@@ -140,7 +140,9 @@ time until the end. Other rules work car by car:
   finish while sharing it.
 - Until a car's start, it charges as it would without the rule.
 - Once started, a car keeps charging until it reaches its limit or the rule's
-  time ends, unless the rule is set to keep charging.
+  time ends, unless the rule is set to keep charging. Under a "finishing at"
+  rule, a car that turns out not to need charging for another hour or more
+  (its battery is smaller than assumed, say) stops, and starts again then.
 
 For "finishing at" rules:
 

@@ -80,8 +80,8 @@ def test_a_latched_car_away_is_not_held_and_gets_its_outside_limit_back():
     c.t += 10; v.observe("pluggedIn", False, "Gen3TWC")
     req.update(night, None); m.setPolicyLimit(None, transition=False); d = m.desired.get(VIN, CHARGE_LIMIT)
     assert req.holds == {} and (d.value, d.restore) == (60, True)              # away: no hold, the outside limit restored
-    c.t += 10; v.observe("pluggedIn", True, "Gen3TWC"); v.observe("batteryLevel", 75, "TeslaMateVehicle")
-    req.update(night, None); assert set(req.holds) == {VIN}                    # back: still latched, though 75% would not start it yet
+    c.t += 10; v.observe("pluggedIn", True, "Gen3TWC"); v.observe("batteryLevel", 70, "TeslaMateVehicle")
+    req.update(night, None); assert set(req.holds) == {VIN}                    # back: still latched, though 70% would not start it until 05:18
 
 def test_policy_thread_calls_set_policy_limit():
     from TWCManager.Policy.Policy import Policy
