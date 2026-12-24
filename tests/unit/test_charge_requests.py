@@ -79,8 +79,20 @@ def _at(hour, minute=0, second=0):
     return datetime(day.year, day.month, day.day, hour, minute, second)
 
 
-def test_a_car_latches_when_its_slack_runs_out_and_stays_latched_when_the_estimate_moves(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "level, held",
+    [
+        # 5 points less is 0.72 h less: the start moves to 22:30, within the
+        # hour, so the car stays started rather than stopping for 25 minutes
+        (55, True),
+        # 30 points less leaves 4 h of slack: the car stops and starts again
+        # at 02:07. A latch begun on one grid reading taken in a spike of
+        # house load once held a car 30 hours early
+        (80, False),
+    ],
+)
+def test_a_car_latches_when_its_slack_runs_out_and_is_released_when_its_start_moves_an_hour_away(
+    monkeypatch, level, held
 ):
     # 50% -> 100% of 100 kWh at 7.68 kW, less 10% lost, with the taper and
     # the last hour: 8.96 h, plus the margin, so the car must start by 21:47
@@ -91,12 +103,12 @@ def test_a_car_latches_when_its_slack_runs_out_and_stays_latched_when_the_estima
     assert requests.holds == {} and requests.changed == frozenset()
     requests.update(_at(22, 0), None)
     assert set(requests.holds) == {VIN} and requests.changed == {VIN}
-    # A higher reading leaves 4 h of slack: a planner without the latch
-    # would stop the car now and start it again later
-    car.observe("batteryLevel", 80, "t")
+    car.observe("batteryLevel", level, "t")
     requests.update(_at(22, 5), None)
-    assert set(requests.holds) == {VIN} and requests.changed == frozenset()
-    assert requests.status()[0]["plannedStart"] == _at(22, 0)
+    assert (VIN in requests.holds) == held
+    assert requests.changed == (frozenset() if held else {VIN})
+    started = requests.status()[0]["plannedStart"]
+    assert (started == _at(22, 0)) == held
 
 
 def test_a_limit_we_hold_the_car_at_is_not_its_target(monkeypatch):
@@ -147,18 +159,20 @@ def test_a_latch_survives_restart(monkeypatch):
     ChargeRequests(m).update(_at(23, 45), None)
     # Restart: the master is built before its settings are loaded, its
     # points are known only once the distributor has run, and the car's
-    # new reading would not start it yet
+    # new reading would not start it until 00:23
     saved = json.loads(json.dumps(m.settings))
     m.settings = dict(LATE)
     requests = ChargeRequests(m)
     m.settings, facts, m.pointFacts = saved, m.pointFacts, {}
-    car.observe("batteryLevel", 90, "t")
+    car.observe("batteryLevel", 68, "t")
     requests.update(_at(23, 50), None)
     assert set(requests.holds) == {VIN}
-    # Rated as soon as its point is known, at the floor of half its rate
+    # Rated as soon as its point is known: 24 points, the taper and the last
+    # hour over the 7.15 h left
     m.pointFacts = facts
     requests.update(_at(23, 51), None)
-    assert requests.holds[VIN].watts == 16 * V
+    expected = ((24 + TAPER) * 1e3 / 0.9 + HOUR) / (429 / 60)
+    assert requests.holds[VIN].watts == pytest.approx(expected)
 
 
 def test_an_overriding_policy_drops_holds_and_keeps_latches(monkeypatch):
@@ -169,7 +183,8 @@ def test_an_overriding_policy_drops_holds_and_keeps_latches(monkeypatch):
     requests.update(_at(23, 46), "Grid Offline")
     assert requests.holds == {} and requests.changed == {VIN}
     assert requests.blockedBy == "Grid Offline"
-    car.observe("batteryLevel", 80, "t")
+    # Not due to start until 00:23
+    car.observe("batteryLevel", 68, "t")
     requests.update(_at(23, 50), None)
     assert set(requests.holds) == {VIN} and requests.blockedBy is None
 
@@ -690,11 +705,11 @@ def test_the_old_api_edits_the_owned_rule_and_keeps_its_limit(monkeypatch):
 
 
 def test_a_car_latched_before_rules_were_listed_stays_latched(monkeypatch):
-    # Stored as one latch per car; at 90% the car would not start yet
+    # Stored as one latch per car; at 68% the car would not start until 00:23
     old = {"rule": "legacy", "end": "2026-12-22T07:00:00"}
     old["start"] = "2026-12-21T23:45:00"
     m = _master(monkeypatch, dict(LATE, chargeRequests={"latches": {VIN: old}}))
-    _car(m, 90)
+    _car(m, 68)
     requests = ChargeRequests(m)
     requests.update(_at(23, 50), None)
     assert set(requests.holds) == {VIN}
@@ -772,6 +787,20 @@ def test_a_car_under_two_capped_rules_counts_only_in_the_one_it_is_held_under(
     requests.update(MON.replace(hour=13), None)
     assert requests.holds[VIN][::2] == (32 * V, "a")
     assert requests.holds[VIN2][::2] == (20 * V, "b")
+
+
+def test_a_car_under_its_own_start_rule_keeps_the_latch_it_began_with(monkeypatch):
+    # 13:00 to 19:00, to 60%: 10 points would wait until 17:18 under a late
+    # rule. Released for that and begun again each pass, the latch would
+    # move its start and be saved every pass
+    rule = {"id": "a", "timing": "start", "from": 780, "to": 1140, "days": 0x7F}
+    m = _master(monkeypatch, dict(LATE, chargeRules=[dict(rule, car=VIN, limit=60)]))
+    _car(m, 50)
+    requests = ChargeRequests(m)
+    for minute in (0, 1):
+        requests.update(MON.replace(hour=13, minute=minute), None)
+    assert set(requests.holds) == {VIN}
+    assert requests.status()[0]["plannedStart"] == MON.replace(hour=13)
 
 
 def test_scheduled_charging_follows_the_start_rule_that_ends_last(monkeypatch):

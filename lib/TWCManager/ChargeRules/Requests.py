@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__.split(".")[0] + ".ChargeRules")
 
 CHARGE_EFFICIENCY = 0.9
 REPLAN_SECS = 300
+# A started car whose start, replanned from its level now, is this far off
+# stops until then. Started cars are held at no less than half their full
+# rate, so each finishes early and its replanned start comes after now; the
+# gap from that start being reached to this keeps a car from flapping
+RELEASE_AFTER = datetime.timedelta(hours=1)
 SELF_CAPPED = 0.9  # of its offer
 KEY = "chargeRequests"
 SLOT = 900
@@ -81,6 +86,7 @@ class _Car(NamedTuple):
     own: Optional[int]  # its own limit
     # The Wh it owes from a given level, or from its level now if higher
     owedFrom: Optional[Callable[[float], float]] = None
+    soc: Optional[float] = None  # its level now, where known
 
 
 def _latch(entry):
@@ -560,7 +566,7 @@ class ChargeRequests:
                         frozenset(budgets),
                     )
                 found[(car.key, rule.id)] = _Car(
-                    rule, row, fact, demand, span, own, owedFrom
+                    rule, row, fact, demand, span, own, owedFrom, soc
                 )
         return found
 
@@ -669,6 +675,13 @@ class ChargeRequests:
         for pair, latch in latches.items():
             car = found.get(pair)
             if car and car.row["reached"]:
+                continue
+            # Charged ahead of need, or started on a reading that has passed.
+            # A car of unknown level owes all its charge, and one late past
+            # its deadline has no start, so neither is released
+            wait = waits.get(pair)
+            ahead = car and car.rule.timing != "start" and car.soc is not None
+            if ahead and wait is not None and wait >= RELEASE_AFTER:
                 continue
             if latch.end in ends.get(pair[1], ()) or (car and car.row["late"]):
                 kept[pair] = latch
