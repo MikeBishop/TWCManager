@@ -220,8 +220,9 @@ def test_the_held_rate_is_not_rerated_inside_five_minutes(monkeypatch):
 
 def test_a_shared_budget_is_planned_in_the_watts_it_offers(monkeypatch):
     # 20 A of wiring, below the point's 32 A, at a 0.9 factor: 7 points and
-    # the taper of 100 kWh, less 10% lost, take 22.2 kWh real, so 24.7 kWh
-    # offered, and the last hour at the point's full rate
+    # the taper of 100 kWh, less 10% lost, offered at the 20 A the car will
+    # get, and the last hour at 20 A. At 20 A the car caps itself under it
+    # only from 96 (52%, 40%, 28% of its 32 A)
     m = _master(monkeypatch)
     m.config["config"].update(
         wiringMaxAmpsAllTWCs=20, realPowerFactorMinAmps=0.9, realPowerFactorMaxAmps=0.9
@@ -229,7 +230,8 @@ def test_a_shared_budget_is_planned_in_the_watts_it_offers(monkeypatch):
     _car(m, 85)
     requests = ChargeRequests(m)
     requests.update(_at(23, 0), None)
-    need = timedelta(hours=((7 + TAPER) * 1000 / 0.9 / 0.9 + HOUR) / (20 * V))
+    taper = 4 + 20 / (0.52 * 32) + 20 / (0.40 * 32) + 20 / (0.28 * 32)
+    need = timedelta(hours=((7 + taper) * 1000 / 0.9 / 0.9 + 20 * V) / (20 * V))
     start = requests.status()[0]["plannedStart"]
     assert abs(start - (TUE_7 - timedelta(minutes=15) - need)) < timedelta(seconds=1)
 
