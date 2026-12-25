@@ -54,6 +54,10 @@ test("status text", () => {
   const cases = [
     [late, [row({ plannedStart: "2026-12-21T23:40:00" })], "starts about 23:40"],
     [late, [row({ plannedStart: "2026-12-22T03:10:00" })], "starts about Tue 03:10"],
+    [late, [row({ plannedStart: "2026-12-22T00:00:00", mayMiss: true, target: 90, deadline: "2026-12-22T05:00:00" })],
+     "starts about Tue 00:00, may not reach 90% by Tue 05:00"],
+    [late, [row({ started: true, amps: 24, mayMiss: true, target: 90, deadline: "2026-12-21T23:00:00" })],
+     "charging at 24 A, may not reach 90% by 23:00"],
     [late, [row({ blockedBy: "Peak Electricity" })], "blocked by Peak Electricity"],
     [late, [row({ blockedBy: "no charging point" })], "no charging point"],
     // Held rates are watts over volts, so rarely whole amps

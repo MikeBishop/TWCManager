@@ -158,7 +158,7 @@ def _rule(entry):
 def _row(**fields):
     # A status row (see status()), not yet started
     row = dict.fromkeys(("packKWh", "deadline", "plannedStart", "blockedBy", "amps"))
-    row.update(started=False, reached=False, late=False)
+    row.update(started=False, reached=False, late=False, mayMiss=False)
     return dict(row, **fields)
 
 
@@ -662,6 +662,7 @@ class ChargeRequests:
             room = master.getGridRoom(limit, load)
             supply["site"] = master.convertAmpsToWatts(min(wiring, room))
         waits = Planner.slack(demands, supply, now)
+        shorts = Planner.short(demands, supply, now)
         # A started car is released on the plan it would have once stopped:
         # one that releases on its own time to full, which a stopped car does
         # not report, starts again on the next pass
@@ -697,6 +698,7 @@ class ChargeRequests:
         rated = {}
         for pair, car in found.items():
             key, rule, starts = pair[0], car.rule, car.rule.timing == "start"
+            car.row["mayMiss"] = pair in shorts
             # A car at its target owes nothing, so has no wait; a start rule
             # starts its car for the whole occurrence, once its point is known
             wait = waits.get(pair)

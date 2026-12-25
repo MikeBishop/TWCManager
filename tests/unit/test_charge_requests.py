@@ -111,6 +111,17 @@ def test_a_car_latches_when_its_slack_runs_out_and_is_released_when_its_start_mo
     assert (started == _at(22, 0)) == held
 
 
+@pytest.mark.parametrize("hour, mayMiss", [(21, False), (23, True)])
+def test_a_rule_says_when_its_car_may_not_reach_its_limit(monkeypatch, hour, mayMiss):
+    # 50% -> 100% takes 8.96 h at the full rate: in time at 21:00, not at
+    # 23:00 with 8 h to 07:00
+    m = _master(monkeypatch)
+    _car(m, 50)
+    requests = ChargeRequests(m)
+    requests.update(_at(hour), None)
+    assert requests.status()[0]["mayMiss"] == mayMiss
+
+
 def test_a_limit_we_hold_the_car_at_is_not_its_target(monkeypatch):
     # A policy holds the car at 50 and it reports 50; its own limit is 90.
     # Taken for its target, the car at 60% would look done and never start

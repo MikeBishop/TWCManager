@@ -46,7 +46,8 @@ curl -X GET http://192.168.1.1:8080/api/getChargeRules
                     "blockedBy": null,
                     "amps": null,
                     "reached": false,
-                    "late": false
+                    "late": false,
+                    "mayMiss": false
                 }
             ]
         }
@@ -78,3 +79,4 @@ Each status entry has:
 | **amps** | The rate it is held at while started, else `null`. |
 | **reached** | `true` when it is at its target. |
 | **late** | `true` when it is still charging past the deadline (`overrun`). |
+| **mayMiss** | `true` when, even at its full rate from now or from when the window opens, it may not reach its target by the deadline. |

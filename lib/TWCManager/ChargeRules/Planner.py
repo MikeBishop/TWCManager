@@ -9,7 +9,7 @@ full rate. The tightest of these sets how long a car can still wait.
 
 import datetime
 import math
-from typing import Dict, FrozenSet, List, NamedTuple, Sequence, Tuple
+from typing import Dict, FrozenSet, List, NamedTuple, Sequence, Set, Tuple
 
 from TWCManager.ChargeRules.Rule import Window, between
 
@@ -81,6 +81,33 @@ def slack(
     for x in owed:
         pair = (x.key, x.rule)
         result[pair] = max(result[pair], between(now, x.opens))
+    return result
+
+
+def short(
+    demands: List[Demand],
+    supply: Dict[str, float],
+    now: datetime.datetime,
+    unavailable: Sequence[Window] = (),
+) -> Set[Tuple[str, str]]:
+    """The (key, rule) pairs that may not reach their limit by the deadline,
+    even charged from now, or from when the window opens, at the full rate.
+    A car owes only its own rule's energy here: a rule due earlier with a
+    higher limit is not this rule's shortfall. Cars due no later than it on
+    a shared budget owe theirs too."""
+    owed = [x for x in demands if x.wattHours > 0]
+    result = set()
+    for group, watts in _groups(owed, supply):
+        for x in group:
+            byCar = {}
+            for y in group:
+                if y.key != x.key and y.deadline <= x.deadline:
+                    byCar[y.key] = max(byCar.get(y.key, 0), y.wattHours)
+            byCar[x.key] = x.wattHours
+            available = _available(max(now, x.opens), x.deadline, unavailable)
+            hours = sum(byCar.values()) / watts if watts > 0 else math.inf
+            if datetime.timedelta(hours=hours) > available:
+                result.add((x.key, x.rule))
     return result
 
 
