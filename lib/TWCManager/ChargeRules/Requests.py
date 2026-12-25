@@ -17,6 +17,7 @@ history holds when the limit changes.
 
 import dataclasses
 import datetime
+import functools
 import json
 import logging
 import math
@@ -84,9 +85,11 @@ class _Car(NamedTuple):
     demand: Optional[Planner.Demand]
     span: Window  # its occurrence
     own: Optional[int]  # its own limit
-    # The Wh it owes from a given level, or from its level now if higher
-    owedFrom: Optional[Callable[[float], float]] = None
+    # The Wh it owes from a given level, or from its level now if higher, at
+    # a rate it will get: the slow last points take longer at a higher rate
+    owedFrom: Optional[Callable[..., float]] = None
     soc: Optional[float] = None  # its level now, where known
+    reported: bool = False  # owing what its own time to full implies
 
 
 def _latch(entry):
@@ -530,7 +533,7 @@ class ChargeRequests:
                     reached=reached,
                     late=late,
                 )
-                demand = owedFrom = None
+                demand = owedFrom = reported = None
                 if fact is not None:
                     # Planned in the watts offered, as the budgets count them:
                     # each delivers the power factor's share at the car
@@ -543,18 +546,22 @@ class ChargeRequests:
                     carWatts = master.convertAmpsToWatts(carAmps)
                     # It charges no faster than the slower of it and its point
                     full = min(fact.maxWatts, carWatts)
-                    estimate = Planner.owedWattHours(
-                        soc or 0, target, perPoint, full, carWatts
-                    )
-                    wattHours = _reportedNeed(car, target, fact, full) or estimate
+                    reported = _reportedNeed(car, target, fact, full)
 
                     def owedFrom(
                         level,
+                        watts=full,
                         soc=soc or 0,
                         target=target,
                         args=(perPoint, full, carWatts),
                     ):
-                        return Planner.owedWattHours(max(soc, level), target, *args)
+                        perPoint, full, carWatts = args
+                        rate = min(full, watts)
+                        return Planner.owedWattHours(
+                            max(soc, level), target, perPoint, rate, carWatts
+                        )
+
+                    wattHours = reported or owedFrom(0)
 
                     budgets = fact.budgets | {"site", "rule:" + rule.id} & supply.keys()
                     demand = Planner.Demand(
@@ -566,7 +573,7 @@ class ChargeRequests:
                         frozenset(budgets),
                     )
                 found[(car.key, rule.id)] = _Car(
-                    rule, row, fact, demand, span, own, owedFrom, soc
+                    rule, row, fact, demand, span, own, owedFrom, soc, bool(reported)
                 )
         return found
 
@@ -661,6 +668,19 @@ class ChargeRequests:
         if load is not None:
             room = master.getGridRoom(limit, load)
             supply["site"] = master.convertAmpsToWatts(min(wiring, room))
+        # Each car owes its slow last points at the most it can draw from
+        # its budgets, as it will charge them
+        for pair, car in found.items():
+            if car.demand:
+                watts = [car.demand.fullWatts]
+                watts += [supply[b] for b in car.demand.budgets if b in supply]
+                owedFrom = functools.partial(car.owedFrom, watts=min(watts))
+                car = car._replace(owedFrom=owedFrom)
+                if not car.reported:
+                    demand = car.demand._replace(wattHours=owedFrom(0))
+                    car = car._replace(demand=demand)
+                found[pair] = car
+        demands = [c.demand for c in found.values() if c.demand and c.span.end > now]
         waits = Planner.slack(demands, supply, now)
         shorts = Planner.short(demands, supply, now)
         # A started car is released on the plan it would have once stopped:
