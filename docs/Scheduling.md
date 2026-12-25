@@ -143,6 +143,9 @@ time until the end. Other rules work car by car:
   time ends, unless the rule is set to keep charging. Under a "finishing at"
   rule, a car that turns out not to need charging for another hour or more
   (its battery is smaller than assumed, say) stops, and starts again then.
+- When a car can't reach its limit in time even charging flat out from the
+  start of its window, the rule's status says it may not. Under a grid limit
+  this is a forecast from the house's usual load.
 
 For "finishing at" rules:
 

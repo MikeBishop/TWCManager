@@ -7,7 +7,13 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from TWCManager.ChargeRules.Planner import Demand, heldWatts, owedWattHours, slack
+from TWCManager.ChargeRules.Planner import (
+    Demand,
+    heldWatts,
+    owedWattHours,
+    short,
+    slack,
+)
 from TWCManager.ChargeRules.Rule import Window
 
 NOW = datetime(2026, 1, 5, 22, 0)
@@ -77,6 +83,26 @@ def test_slack_counts_only_available_time():
         [d("a", 9, 14.4)], {"wiring": 7200}, NOW, unavailable=[Window(h(4), h(7))]
     )
     assert inHours(result) == {("a", "r"): 3.75}
+
+
+@pytest.mark.parametrize(
+    "demands, expected",
+    [
+        # 2 h owed in 2 h: makes it, with none of the start's margin left
+        ([d("a", 2, 14.4)], set()),
+        # 2 h owed in the 1.5 h after its window opens
+        ([d("a", 2, 14.4, opens=0.5)], {("a", "r")}),
+        # each fits alone; together they need 4 h of the 3 h on one supply
+        ([d("a", 3, 14.4), d("b", 3, 14.4)], {("a", "r"), ("b", "r")}),
+        # the higher limit due first is short; the lower one due later is not
+        (
+            [d("a", 2, 21.6, rule="r1"), d("a", 2.5, 14.4, rule="r2")],
+            {("a", "r1")},
+        ),
+    ],
+)
+def test_short(demands, expected):
+    assert short(demands, {"wiring": 7200}, NOW) == expected
 
 
 @pytest.mark.parametrize(
