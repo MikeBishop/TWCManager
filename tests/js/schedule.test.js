@@ -36,6 +36,13 @@ test("rule and line round-trip, including its own limit and all cars", () => {
   }
 });
 
+test("changing a line's timing keeps its window", () => {
+  const late = { time: "05:00", until: "", notBefore: "00:00" };
+  const start = { time: "00:00", until: "05:00", notBefore: "" };
+  assert.deepEqual(S.retimed(late, "start"), start);
+  assert.deepEqual(S.retimed(start, "late"), late);
+});
+
 test("status text", () => {
   // Monday 21 December 2026, 20:00 local
   const now = new Date(2026, 11, 21, 20, 0);
