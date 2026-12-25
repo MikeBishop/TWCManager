@@ -449,6 +449,29 @@ def test_a_charging_car_is_planned_from_its_own_time_to_full(
     assert abs(start - (TUE_7 - timedelta(minutes=15) - need)) < timedelta(seconds=1)
 
 
+def test_a_started_car_reporting_a_short_time_to_full_stays_started(monkeypatch):
+    # Stopped, 50% -> 80% is planned at 4.34 h, so the car starts by 02:25.
+    # Charging, it reports 1 h. Released on that, it would stop, be planned
+    # at 4.34 h again and start again: a car once flapped every 90 s for
+    # three hours this way
+    m = _master(monkeypatch, limit=80)
+    car = _car(m, 50)
+    requests = ChargeRequests(m)
+    requests.update(_at(2, 30), None)
+    assert VIN in requests.holds
+    for field, value in [
+        ("chargingState", "Charging"),
+        ("chargeLimit", 80),
+        ("timeToFullCharge", 1.0),
+        ("actualCurrent", 32),
+        ("voltage", V),
+        ("phases", 1),
+    ]:
+        car.observe(field, value, "t")
+    requests.update(_at(2, 31), None)
+    assert VIN in requests.holds
+
+
 def test_a_car_slower_than_its_point_is_planned_and_held_at_its_own_rate(
     monkeypatch,
 ):

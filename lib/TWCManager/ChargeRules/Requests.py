@@ -663,6 +663,15 @@ class ChargeRequests:
             supply["site"] = master.convertAmpsToWatts(min(wiring, room))
         waits = Planner.slack(demands, supply, now)
         shorts = Planner.short(demands, supply, now)
+        # A started car is released on the plan it would have once stopped:
+        # one that releases on its own time to full, which a stopped car does
+        # not report, starts again on the next pass
+        stopped = [
+            c.demand._replace(wattHours=c.owedFrom(0))
+            for c in found.values()
+            if c.demand and c.span.end > now
+        ]
+        restarts = Planner.slack(stopped, supply, now)
         shownStarts = self._shownStarts(found, waits, supply, now)
         # A latch lasts while the window it ends with has opened, in real
         # time across a clock change; past it only while the car is late
@@ -680,7 +689,7 @@ class ChargeRequests:
             # Charged ahead of need, or started on a reading that has passed.
             # A car of unknown level owes all its charge, and one late past
             # its deadline has no start, so neither is released
-            wait = waits.get(pair)
+            wait = restarts.get(pair)
             ahead = car and car.rule.timing != "start" and car.soc is not None
             if ahead and wait is not None and wait >= RELEASE_AFTER:
                 continue
